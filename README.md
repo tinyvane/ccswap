@@ -46,6 +46,7 @@ Codex accounts work the same way: run `codex login`, then `ccswap codex add`.
 - [How it works](#how-it-works)
 - [Where ccswap stores data](#where-ccswap-stores-data)
 - [Menu bar (macOS)](#menu-bar-macos)
+- [Tray (Windows)](#tray-windows)
 - [Claude Code statusline and mod](#claude-code-statusline-and-mod)
 - [Advanced](#advanced)
 - [Agent skill](#agent-skill)
@@ -344,6 +345,62 @@ ccswap menubar --uninstall-service   # stop it and remove the plist
 The agent lives at `~/Library/LaunchAgents/com.ccswap.menubar.plist` and logs to `~/Library/Logs/com.ccswap.menubar.{log,err}`. It pins the `ccswap` console script, whose path survives an upgrade — but the running process keeps the old build until it restarts, so after `ccswap upgrade` either re-run `--install-service` or `launchctl kickstart -k gui/$(id -u)/com.ccswap.menubar`.
 
 </details>
+
+## Tray (Windows)
+
+Install the optional tray dependencies into a **non-editable** tool environment:
+
+```powershell
+uv tool install "ccswap[menubar]"
+# Or install a local checkout as a copied package (do not use -e):
+uv tool install "H:\SyncRepos\ccswap[menubar]"
+ccswap menubar
+```
+
+The installed app and its interpreter must be outside the source checkout and H: drive.
+The login service refuses editable/development installs; the normal uv tool environment
+and `%USERPROFILE%\.local\bin` launcher keep it independent of the sync drive.
+
+```powershell
+ccswap menubar --install-service     # start now and at login; restart after crashes
+ccswap menubar --service-status
+ccswap menubar --uninstall-service   # stop the supervisor and child; remove startup entry
+```
+
+The startup value is `ccswap-tray` in
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. Logs are in
+`~/.claude-swap-backup/tray.log` (1 MiB with three rotated backups).
+Supervisor diagnostics and child stdout/stderr go to `tray.stdout.log`, rotated to
+`tray.stdout.log.1` at supervisor startup when larger than 5 MiB (truncated if a
+manual tray still holds the file open).
+**Open full log…** reveals the account activity log.
+Starting a second tray prints `ccswap tray is already running.` and exits with code 3.
+Installing the service waits up to five seconds for the supervisor to acknowledge startup;
+failure returns a non-zero exit and the log paths. If a manual tray is open, status shows
+`running (manual instance, supervisor waiting)`: choose **Quit** in the manual tray to
+hand over. Uninstall can stop the waiting supervisor without closing the manual tray.
+**Quit** finishes queued manual account actions first, then waits up to 60 seconds for
+an in-flight auto-switch. If that wait expires, it logs a warning and sends a notification
+to run `ccswap list` to check account state before exiting anyway.
+Uninstall requests graceful shutdown, allowing up to about 2.5 minutes (150 seconds) in
+the worst case for manual actions and auto-switch iterations to finish before forcing
+the tray Job Object to exit. It waits up to 165 seconds for the supervisor (or an
+orphaned child), verifying and retaining the same process
+handle for any forced fallback. The Job Object also cleans up the tray tree if the
+supervisor crashes. Shutdown failures are logged in `tray.stdout.log`.
+The popup guard requires pystray 0.19.x; startup refuses an incompatible backend with
+a clear error if its required private menu hooks are missing.
+If Windows Startup Apps disables the entry, service status reports that setting.
+Quit the tray before reinstalling or upgrading, then rerun `--install-service`.
+
+Windows may put the icon in the notification-area overflow: drag it out to keep it visible.
+Left-click refreshes; right-click opens the account and settings menu. The icon shows
+usage for the selected title window; with `title_pct=both`, its number is the tightest
+(highest utilization) window. Green is below 70%, amber is below the auto-switch
+threshold, red is at/above it, and `!` means exhausted. `?` means usage is unknown.
+Codex is unavailable when its authentication store is keyring-backed; use file-backed
+Codex authentication to manage it from the tray.
+
 
 ## Claude Code statusline and mod
 

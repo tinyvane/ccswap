@@ -16,6 +16,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from claude_swap.winproc import no_window_kwargs
 from claude_swap.paths import get_claude_config_home
 
 logger = logging.getLogger(__name__)
@@ -365,6 +366,7 @@ def is_codex_running() -> bool:
                 capture_output=True,
                 text=True,
                 timeout=5,
+                **no_window_kwargs(),
             )
             return "codex.exe" in completed.stdout.lower()
         # pgrep -x matches the executable name exactly, so it won't fire on

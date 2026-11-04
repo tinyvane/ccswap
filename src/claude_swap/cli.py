@@ -1119,6 +1119,31 @@ def _menubar_service(args) -> int:
     non-returning call — folding the service paths inline would leave the
     reader tracing which branches fall through to launching the app.
     """
+    if sys.platform == "win32":
+        from claude_swap import windows_service
+
+        if args.install_service:
+            result = windows_service.install()
+            print(f"Tray service installed (ccswap-tray): {result['state']}.")
+        elif args.uninstall_service:
+            print("Stopping tray (waiting for any in-flight switch)…", flush=True)
+            result = windows_service.uninstall()
+            print("Tray service removed." if result["was_loaded"] or result["removed_plist"]
+                  else "Tray service was not installed.")
+        else:
+            result = windows_service.status()
+            state = result["state"] if result["installed"] or result["loaded"] else "not installed"
+            pid = f" (pid {result['pid']})" if result["pid"] else ""
+            print(f"Tray service: {state}{pid}")
+        print(f"  registry: {result['registry']}")
+        print(f"  command:  {result['command'] or '(none)'}")
+        print(f"  log:      {result['log']}")
+        if result.get("manual_waiting"):
+            print("Quit the manual tray to hand over to the supervisor.")
+        if result["startup_disabled"]:
+            warning("Startup is disabled in Windows Startup Apps. Enable ccswap-tray there.")
+        return 0
+
     from claude_swap import launch_agent
 
     if args.install_service:
@@ -1269,8 +1294,8 @@ Commands:
   %(prog)s import-usage <path>        adopt usage another machine read (list --json)
   %(prog)s tui                        interactive dashboard (also: bare %(prog)s)
   %(prog)s watch                      dashboard, opened on the live watch page
-  %(prog)s menubar                    macOS menu bar app
-  %(prog)s menubar --install-service  keep the menu bar running via launchd
+  %(prog)s menubar                    macOS menu bar / Windows tray app
+  %(prog)s menubar --install-service  start at login (macOS / Windows)
   %(prog)s upgrade                    self-upgrade to latest
   %(prog)s purge                      remove all ccswap data
 
@@ -1402,20 +1427,20 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         "--install-service",
         action="store_true",
         help=(
-            "With 'menubar': install a launchd LaunchAgent so the menu bar "
-            "starts at login and restarts on crash (macOS)"
+            "With 'menubar': install a login service so the menu bar / tray "
+            "starts at login and restarts on crash (macOS / Windows)"
         ),
     )
     parser.add_argument(
         "--uninstall-service",
         action="store_true",
-        help="With 'menubar': stop the LaunchAgent and remove its plist (macOS)",
+        help="With 'menubar': stop and remove the login service (macOS / Windows)",
     )
     parser.add_argument(
         "--service-status",
         action="store_true",
         help=(
-            "With 'menubar': report whether the LaunchAgent is installed "
+            "With 'menubar': report whether the login service is installed "
             "and running"
         ),
     )
@@ -1697,15 +1722,17 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
 
             sys.exit(tui_run(switcher, start="watch"))
         elif args.menubar:
-            if sys.platform != "darwin":
-                error("The menu bar is only available on macOS.")
+            if sys.platform not in ("darwin", "win32"):
+                error("The menu bar is only available on macOS and Windows.")
                 sys.exit(1)
             if args.install_service or args.uninstall_service or args.service_status:
                 sys.exit(_menubar_service(args))
             # menubar is import-safe without the extra; a missing rumps
             # surfaces from run() as a ClaudeSwitchError with the install hint.
-            from claude_swap.menubar import run as menubar_run
-
+            if sys.platform == "win32":
+                from claude_swap.tray_windows import run as menubar_run
+            else:
+                from claude_swap.menubar import run as menubar_run
 
             sys.exit(menubar_run(switcher))
     except ClaudeSwitchError as e:

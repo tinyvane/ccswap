@@ -1853,3 +1853,101 @@ class TestImportUsageCli:
                 cli.main()
         assert exc.value.code == 2
         assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('flag', [None, '--install-service', '--service-status', '--uninstall-service'])
+def test_windows_menubar_dispatch(monkeypatch, capsys, flag):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from claude_swap import tray_windows, windows_service
+
+    fake = Mock(return_value=SimpleNamespace(_is_running_in_container=lambda: False))
+    monkeypatch.setattr(cli, 'ClaudeAccountSwitcher', fake)
+    monkeypatch.setattr(sys, 'platform', 'win32')
+    monkeypatch.setattr(cli.os, 'geteuid', lambda: 1000, raising=False)
+    monkeypatch.setattr(sys, 'argv', ['ccswap', 'menubar'] + ([flag] if flag else []))
+    run = Mock(return_value=0)
+    monkeypatch.setattr(tray_windows, 'run', run)
+    result = dict(installed=True, loaded=True, state='running', pid=123,
+                  was_loaded=True, removed_plist=True, registry='HKCU/Run/ccswap-tray',
+                  command='tray.exe --supervise', log='tray.log', startup_disabled=False)
+    calls = {}
+    for name in ('install', 'status', 'uninstall'):
+        calls[name] = Mock(return_value=result)
+        monkeypatch.setattr(windows_service, name, calls[name])
+    framework = Mock(side_effect=AssertionError('Windows must not inspect framework builds'))
+    monkeypatch.setattr('claude_swap.menubar.framework_build_warning', framework)
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 0
+    framework.assert_not_called()
+    if flag is None:
+        run.assert_called_once_with(fake.return_value)
+        assert all(not call.called for call in calls.values())
+    else:
+        run.assert_not_called()
+        expected = {'--install-service': 'install', '--service-status': 'status', '--uninstall-service': 'uninstall'}[flag]
+        calls[expected].assert_called_once_with()
+        assert sum(c.call_count for c in calls.values()) == 1
+        assert 'tray.log' in capsys.readouterr().out
+
+
+
+def test_windows_install_failure_returns_nonzero(monkeypatch, capsys):
+    from unittest.mock import Mock
+    from claude_swap import windows_service
+    from claude_swap.exceptions import ClaudeSwitchError
+    monkeypatch.setattr(cli, 'ClaudeAccountSwitcher', Mock())
+    monkeypatch.setattr(sys, 'platform', 'win32')
+    monkeypatch.setattr(cli.os, 'geteuid', lambda: 1000, raising=False)
+    monkeypatch.setattr(sys, 'argv', ['ccswap', 'menubar', '--install-service'])
+    monkeypatch.setattr(windows_service, 'install', Mock(side_effect=ClaudeSwitchError('Tray service failed to start. See tray.log.')))
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 1
+    output = capsys.readouterr()
+    assert 'failed to start' in output.err
+    assert 'Tray service installed' not in output.out
+
+
+def test_windows_install_manual_handover_message(monkeypatch, capsys):
+    from types import SimpleNamespace
+    from claude_swap import windows_service
+    result = dict(state='running (manual instance, supervisor waiting)', manual_waiting=True,
+                  registry='HKCU/Run', command='tray.exe', log='tray.log', startup_disabled=False)
+    monkeypatch.setattr(sys, 'platform', 'win32')
+    monkeypatch.setattr(windows_service, 'install', lambda: result)
+    assert cli._menubar_service(SimpleNamespace(install_service=True)) == 0
+    output = capsys.readouterr().out
+    assert result['state'] in output
+    assert 'Quit the manual tray to hand over' in output
+
+
+def test_windows_already_running_exit_propagates(monkeypatch):
+    from unittest.mock import Mock
+    from claude_swap import tray_windows
+    monkeypatch.setattr(cli, 'ClaudeAccountSwitcher', Mock())
+    monkeypatch.setattr(sys, 'platform', 'win32')
+    monkeypatch.setattr(cli.os, 'geteuid', lambda: 1000, raising=False)
+    monkeypatch.setattr(sys, 'argv', ['ccswap', 'menubar'])
+    monkeypatch.setattr(tray_windows, 'run', lambda switcher: tray_windows.EXIT_ALREADY_RUNNING)
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 3
+
+
+
+def test_windows_uninstall_prints_progress_before_waiting(monkeypatch, capsys):
+    from types import SimpleNamespace
+    from claude_swap import windows_service
+
+    monkeypatch.setattr(sys, 'platform', 'win32')
+
+    def uninstall():
+        assert capsys.readouterr().out == 'Stopping tray (waiting for any in-flight switch)…\n'
+        return dict(was_loaded=True, removed_plist=True, registry='HKCU/Run',
+                    command=None, log='tray.log', startup_disabled=False)
+
+    monkeypatch.setattr(windows_service, 'uninstall', uninstall)
+    assert cli._menubar_service(SimpleNamespace(install_service=False, uninstall_service=True)) == 0
+    assert 'Tray service removed.' in capsys.readouterr().out

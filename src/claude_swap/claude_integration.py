@@ -27,6 +27,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from claude_swap.winproc import no_window_kwargs
 from claude_swap.exceptions import ConfigError
 from claude_swap.fsutil import replace_with_retry
 from claude_swap.paths import get_claude_config_home
@@ -232,6 +233,7 @@ def _run(argv: list[str], timeout: float) -> subprocess.CompletedProcess:
             text=True,
             stdin=subprocess.DEVNULL,
             timeout=timeout,
+            **no_window_kwargs(),
         )
     except subprocess.TimeoutExpired as e:
         raise ConfigError(f"'{' '.join(argv[1:])}' timed out after {timeout:g}s") from e
