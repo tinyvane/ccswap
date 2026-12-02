@@ -906,6 +906,16 @@ class MenuBarController:
             else:
                 os.startfile(str(self.log_path.parent))
             return
+        if sys.platform == "linux":
+            target = self.log_path if self.log_path.exists() else self.log_path.parent
+            subprocess.Popen(
+                ["xdg-open", str(target)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return
         # Reveal the log in Finder (-R); if it doesn't exist yet, open the dir.
         target = self.log_path if self.log_path.exists() else self.log_path.parent
         subprocess.run(["open", "-R", str(target)], check=False)
