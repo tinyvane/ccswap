@@ -23,6 +23,7 @@ from ccswap.menubar_controller import MenuBarController
 
 logger = logging.getLogger("ccswap.tray")
 EXIT_ALREADY_RUNNING = windows_service.EXIT_ALREADY_RUNNING
+EXIT_QUIT_INCOMPLETE = windows_service.EXIT_QUIT_INCOMPLETE
 SHUTDOWN_DRAIN_SECONDS = 60
 GREY = (110, 118, 129)
 GREEN = (35, 145, 80)
@@ -310,6 +311,7 @@ def run(switcher):
     executor = None
     icon = controller = ticker = quit_event = None
     failed = []
+    drain_incomplete = False
     drained = False
     try:
         executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tray-action")
@@ -345,7 +347,7 @@ def run(switcher):
         controller._on_main = on_main
 
         def quiesce():
-            nonlocal drained
+            nonlocal drained, drain_incomplete
             with state_lock:
                 if not controller.quiesce(wait=SHUTDOWN_DRAIN_SECONDS):
                     logger.warning(
@@ -366,7 +368,7 @@ def run(switcher):
                             "Tray auto-switch engines did not stop within %ss",
                             SHUTDOWN_DRAIN_SECONDS,
                         )
-                    failed.append(True)
+                    drain_incomplete = True
                 drained = True
 
         def shutdown():
@@ -487,7 +489,9 @@ def run(switcher):
                 request_quit()
 
         icon.run(setup=setup)
-        return 1 if failed else 0
+        if failed:
+            return 1
+        return EXIT_QUIT_INCOMPLETE if drain_incomplete else 0
     finally:
         closing.set()
         stopped.set()

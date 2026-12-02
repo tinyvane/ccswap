@@ -13,6 +13,7 @@ from pathlib import Path, PureWindowsPath
 from ccswap.exceptions import ClaudeSwitchError
 
 EXIT_ALREADY_RUNNING = 3
+EXIT_QUIT_INCOMPLETE = 4
 CHILD_SHUTDOWN_GRACE_SECONDS = 150
 CREATE_SUSPENDED = 0x00000004
 QUIT_EVENT_ENV = "CCSWAP_TRAY_QUIT_EVENT"
@@ -574,6 +575,9 @@ def supervise(child_argv, *, popen=None, sleep=None, clock=time.monotonic, home=
             _write_pids(pid_path, identity, waiting=waiting)
             if code == 0:
                 return 0
+            if code == EXIT_QUIT_INCOMPLETE:
+                logger.warning("Tray exited after user quit with incomplete drain; not restarting")
+                return code
             if waiting:
                 continue  # Neither a clean quit nor a crash.
             now = clock()

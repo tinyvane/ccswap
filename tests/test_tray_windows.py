@@ -589,8 +589,32 @@ def test_run_quiesce_timeout_drains_engines_notifies_and_exits_nonzero(monkeypat
     code = tray.run(switcher)
     driver.join(timeout=5)
 
-    assert code == 1
+    assert code == tray.EXIT_QUIT_INCOMPLETE
     assert ("quiesce", 1) in events
     assert ("stop", 1) in events
     assert any("Quit drain timed out" in title for title, _ in notifications)
+
+
+def test_supervisor_does_not_restart_after_user_quit_drain_timeout(monkeypatch, tmp_path):
+    from ccswap import windows_service as service
+
+    monkeypatch.setattr(service.sys, "platform", "win32")
+    monkeypatch.setattr(service, "acquire_mutex", lambda name: 99)
+    monkeypatch.setattr(service, "release_mutex", lambda handle: None)
+    monkeypatch.setattr(service, "_tray_running", lambda: False)
+    monkeypatch.setattr(service, "_process_identity", lambda pid: {"pid": pid, "created": 1000, "image": "ccswap-tray.exe"})
+    monkeypatch.setattr(service, "_resume_process", lambda child: None)
+    monkeypatch.setattr(service, "_StopEvent", lambda rec: SimpleNamespace(wait=lambda s=0: False, close=lambda: None))
+    monkeypatch.setattr(service, "_NamedEvent", lambda name: SimpleNamespace(set=lambda: None, close=lambda: None))
+    monkeypatch.setattr(service, "_Job", lambda: SimpleNamespace(assign=lambda c: None, terminate=lambda: None, close=lambda: None))
+
+    launches = []
+
+    def fake_popen(argv, **kwargs):
+        launches.append(argv)
+        return SimpleNamespace(pid=200, _handle=20, wait=lambda timeout=None: service.EXIT_QUIT_INCOMPLETE, kill=lambda: None)
+
+    rc = service.supervise(["ccswap-tray.exe"], popen=fake_popen, sleep=lambda s: None, home=tmp_path)
+    assert rc == service.EXIT_QUIT_INCOMPLETE
+    assert len(launches) == 1
 
