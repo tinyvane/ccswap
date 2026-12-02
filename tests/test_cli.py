@@ -644,9 +644,9 @@ class TestCLI:
         out = capsys.readouterr().out
         assert "running" in out and "4242" in out
 
-    def test_menubar_service_flags_still_refuse_off_macos(self, monkeypatch):
+    def test_menubar_service_flags_still_refuse_off_supported_platforms(self, monkeypatch):
         self._service_harness(monkeypatch, ["cswap", "menubar", "--install-service"])
-        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setattr(sys, "platform", "freebsd")
 
         with pytest.raises(SystemExit) as exc:
             cli.main()
