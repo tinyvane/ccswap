@@ -548,6 +548,15 @@ def block_real_keychain(request, monkeypatch):
     monkeypatch.setattr(_macos_keychain, "item_exists", store.item_exists)
     monkeypatch.setattr(_macos_keychain, "set_password", store.set_password)
     monkeypatch.setattr(_macos_keychain, "delete_password", store.delete_password)
+    try:
+        from ccswap import windows_cred as _windows_cred
+    except ImportError:
+        _windows_cred = None
+    if _windows_cred is not None:
+        win_store = _KeychainStore()
+        monkeypatch.setattr(_windows_cred, "get_password", win_store.get_password)
+        monkeypatch.setattr(_windows_cred, "set_password", win_store.set_password)
+        monkeypatch.setattr(_windows_cred, "delete_password", win_store.delete_password)
     yield store
 
 
