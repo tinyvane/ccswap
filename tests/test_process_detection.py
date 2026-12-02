@@ -68,10 +68,13 @@ class TestIsCodexRunning:
              )) as run:
             assert is_codex_running() is expected
 
+        from ccswap import winproc
+
         run.assert_called_once_with(
             ["tasklist", "/FI", "IMAGENAME eq codex.exe", "/NH"],
             capture_output=True,
             timeout=5,
+            **winproc.no_window_kwargs(),
         )
 
 

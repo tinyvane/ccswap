@@ -556,7 +556,11 @@ def block_real_keychain(request, monkeypatch):
         win_store = _KeychainStore()
         monkeypatch.setattr(_windows_cred, "get_password", win_store.get_password)
         monkeypatch.setattr(_windows_cred, "set_password", win_store.set_password)
-        monkeypatch.setattr(_windows_cred, "delete_password", win_store.delete_password)
+        monkeypatch.setattr(
+            _windows_cred,
+            "delete_password",
+            lambda service, account: win_store.data.pop((service, account), None) is not None,
+        )
     yield store
 
 

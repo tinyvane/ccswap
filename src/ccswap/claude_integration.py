@@ -27,6 +27,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from ccswap import winproc
 from ccswap.exceptions import ConfigError
 from ccswap.fsutil import replace_with_retry
 from ccswap.paths import get_claude_config_home
@@ -242,6 +243,7 @@ def _run(argv: list[str], timeout: float) -> subprocess.CompletedProcess:
             text=True,
             stdin=subprocess.DEVNULL,
             timeout=timeout,
+            **winproc.no_window_kwargs(),
         )
     except subprocess.TimeoutExpired as e:
         raise ConfigError(f"'{' '.join(argv[1:])}' timed out after {timeout:g}s") from e

@@ -33,7 +33,7 @@
 - Shows every account's 5-hour, 7-day and Codex weekly usage with reset times in `ccswap list`. A `last read 2h ago (http-429)` line above an account's numbers means its latest check failed, and a row reading `?   reset <time>` (a bare `?` in the menu bar) is a window that has reset since the numbers were read.
 - `ccswap auto` switches to the account with the most quota left once the active one crosses 90%, before the rate limit hits.
 - `ccswap run 2` starts Claude Code as account 2 in one terminal only, so two accounts work in parallel.
-- A full-screen dashboard (`ccswap`) on macOS, Linux and Windows, and an optional macOS menu bar app.
+- A full-screen dashboard (`ccswap`) on macOS, Linux and Windows, and optional macOS menu bar and Windows tray apps.
 - A [Raycast extension](https://www.raycast.com/errhythm/ccswap) that lists accounts with their usage and switches with one keystroke.
 - `--json` output and exit codes for scripts and cron.
 
@@ -75,6 +75,8 @@ Optional [five-hour window warming](docs/auto-switching.md#optional-five-hour-wi
 **Dashboard.** Run `ccswap` for the dashboard above, or `ccswap watch` for a live usage monitor. [Dashboard and menu bar](https://github.com/errhythm/ccswap/blob/main/docs/dashboard.md)
 
 **Menu bar (macOS).** `ccswap menubar` puts every provider's usage one click away: switch or add accounts, pick a switch strategy, turn auto-switch on and change settings from the popover. `ccswap menubar --install-service` starts it at login. It needs the extra: `uv tool install --force "ccswap[menubar]"`. Prefer a plain text menu? Set `menubar.style` to `classic`.
+
+**System tray (Windows).** Install with `uv tool install --force "ccswap[menubar]"`, then run `ccswap menubar` or the windowless `ccswap-tray` launcher. The tray shares the classic menu's Claude Code, Codex and Antigravity accounts and quotas, including Gemini Models 5h/weekly and Claude & GPT quotas. Left-click refreshes; right-click opens account actions and percentage display settings. Antigravity uses Windows Credential Manager. Use `ccswap menubar --install-service` for login startup and crash supervision, `--service-status` to inspect it, and `--uninstall-service` to stop and remove it. Startup requires a non-editable installation outside the source tree and H: drive. If Windows Startup Apps has disabled `ccswap-tray`, enable it there. Logs are in `~/.claude-swap-backup/tray.log` and `tray.stdout.log`.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/errhythm/ccswap/main/assets/menubar-popover.png" width="360" alt="ccswap menu bar popover: Claude Code, Codex and Antigravity cards, each with a usage ring and a Switch button per account">

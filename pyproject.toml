@@ -37,6 +37,7 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
     "Environment :: MacOS X",
+    "Environment :: Win32 (MS Windows)",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Natural Language :: English",
@@ -55,9 +56,11 @@ classifiers = [
 
 [project.optional-dependencies]
 menubar = [
-    "pyobjc-framework-Cocoa>=12",
-    "pyobjc-framework-WebKit>=12",
-    "rumps>=0.4.0",  # classic text menu only
+    "pyobjc-framework-Cocoa>=12; sys_platform == 'darwin'",
+    "pyobjc-framework-WebKit>=12; sys_platform == 'darwin'",
+    "rumps>=0.4.0; sys_platform == 'darwin'",  # classic text menu only
+    "pystray>=0.19.5,<0.20; sys_platform == 'win32'",
+    "Pillow>=10.1; sys_platform == 'win32'",
 ]
 
 [project.urls]
@@ -71,6 +74,9 @@ Upstream = "https://github.com/realiti4/claude-swap"
 
 [project.scripts]
 ccswap = "ccswap.cli:main"
+
+[project.gui-scripts]
+ccswap-tray = "ccswap.tray_windows:gui_main"
 
 [build-system]
 requires = ["hatchling"]

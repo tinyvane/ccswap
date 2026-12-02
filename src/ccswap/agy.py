@@ -16,7 +16,7 @@ from datetime import datetime
 from collections.abc import Callable
 from pathlib import Path
 
-from ccswap import macos_keychain, paths, spawn, usage_history
+from ccswap import macos_keychain, paths, spawn, usage_history, windows_cred, winproc
 from ccswap.exceptions import ClaudeSwitchError
 from ccswap.fsutil import atomic_write_text
 from ccswap.json_output import SCHEMA_VERSION, usage_row_fields
@@ -162,6 +162,8 @@ def parse_usage(document: dict) -> dict:
             if not isinstance(name, str) or not name or not isinstance(buckets, list):
                 raise ValueError
             for bucket in buckets:
+                if isinstance(bucket, dict) and bucket.get("disabled") is True:
+                    continue
                 fraction = bucket["remaining_fraction"]
                 window, reset = bucket["window"], bucket["reset_time"]
                 bucket_id, bucket_name = bucket["id"], bucket["name"]
@@ -294,19 +296,27 @@ class AgyAccountSwitcher:
         if any(os.environ.get(key) for key in _SSH_KEYS):
             credential = Credential.parse(_json_file(fallback)) if fallback.exists() else None
             return NativeLogin("file", credential)
-        if sys.platform != "darwin":
-            raise AgyError("Native Antigravity switching requires macOS Keychain or an SSH file backend")
+        if sys.platform not in ("darwin", "win32"):
+            raise AgyError("Native Antigravity switching requires macOS Keychain, Windows Credential Manager, or an SSH file backend")
         marker = fallback.parent / "cache/antigravity-keyring-unavailable"
         if marker.exists():
             raise AgyError("Antigravity native backend is ambiguous; keyring-unavailable marker exists")
-        try:
-            raw = macos_keychain.get_password(_SERVICE, _ACCOUNT)
-        except macos_keychain.KEYCHAIN_ERRORS:
-            raise AgyError("Cannot read Antigravity native Keychain") from None
+        if sys.platform == "win32":
+            backend, backend_name = "wincred", "Windows Credential Manager"
+            try:
+                raw = windows_cred.get_password(_SERVICE, _ACCOUNT)
+            except windows_cred.CRED_ERRORS:
+                raise AgyError("Cannot read Antigravity Windows Credential Manager") from None
+        else:
+            backend, backend_name = "keychain", "Keychain"
+            try:
+                raw = macos_keychain.get_password(_SERVICE, _ACCOUNT)
+            except macos_keychain.KEYCHAIN_ERRORS:
+                raise AgyError("Cannot read Antigravity native Keychain") from None
         credential = None
         if raw is not None:
             try:
-                # Antigravity's Go keyring client wraps macOS values in prefixed base64.
+                # Accept the optional wrapper used by Antigravity's Go keyring client.
                 raw = raw.strip()
                 prefix = "go-keyring-base64:"
                 if raw.startswith(prefix):
@@ -320,14 +330,17 @@ class AgyAccountSwitcher:
         if fallback.exists():
             file_credential = Credential.parse(_json_file(fallback))
             if credential is None or file_credential.document != credential.document:
-                raise AgyError("Antigravity Keychain and fallback file conflict")
-            # A stale duplicate would become active if the Keychain later failed.
-            raise AgyError("Antigravity has both Keychain and fallback credentials; backend is ambiguous")
-        return NativeLogin("keychain", credential)
+                raise AgyError(f"Antigravity {backend_name} and fallback file conflict")
+            # A stale duplicate would become active if the native backend later failed.
+            raise AgyError(f"Antigravity has both {backend_name} and fallback credentials; backend is ambiguous")
+        return NativeLogin(backend, credential)
 
     @staticmethod
     def _preflight(login: NativeLogin, target: Credential) -> None:
-        if login.backend == "keychain":
+        if login.backend == "wincred":
+            if len(_encode(target.document).encode("utf-8")) > windows_cred.CRED_MAX_CREDENTIAL_BLOB_SIZE:
+                raise AgyError("Antigravity credentials exceed the safe Windows Credential Manager write size")
+        elif login.backend == "keychain":
             command = (f'add-generic-password -U -a "{_ACCOUNT}" -s "{_SERVICE}" '
                        f'-X {_encode(target.document).encode("utf-8").hex()}\n')
             if len(command.encode("utf-8")) > macos_keychain.SECURITY_STDIN_LINE_LIMIT:
@@ -340,9 +353,11 @@ class AgyAccountSwitcher:
         try:
             if original.backend == "file":
                 self._write(Path.home() / _RELATIVE_AUTH, target.document)
+            elif original.backend == "wincred":
+                windows_cred.set_password(_SERVICE, _ACCOUNT, _encode(target.document))
             else:
                 macos_keychain.set_password(_SERVICE, _ACCOUNT, _encode(target.document))
-        except (AgyError, *macos_keychain.KEYCHAIN_ERRORS):
+        except (AgyError, *macos_keychain.KEYCHAIN_ERRORS, *windows_cred.CRED_ERRORS):
             failed = True
         try:
             observed = self._native()
@@ -594,7 +609,11 @@ class AgyAccountSwitcher:
         try:
             _private_dir(home)
             self._write(auth_path, credential.document)
-            env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL", "SYSTEMROOT", "WINDIR", "TMPDIR") if key in os.environ}
+            env = {key: os.environ[key] for key in (
+                "PATH", "LANG", "LC_ALL", "SYSTEMROOT", "WINDIR", "TMPDIR", "TEMP", "TMP",
+                "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+                "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+            ) if key in os.environ}
             env.update(HOME=str(home), USERPROFILE=str(home), SSH_TTY="/dev/ccswap-usage")
             if deadline <= time.monotonic():
                 raise _UsageSkipped
@@ -619,7 +638,8 @@ class AgyAccountSwitcher:
                 extra = [] if prompt == _USAGE_PROMPT else ["--sandbox", "--disable-slash-commands"]
                 result = spawn.run([binary, "-p", prompt, "--output-format", "json", *extra],
                                    cwd=home, env=env, capture_output=True, text=True,
-                                   stdin=subprocess.DEVNULL, timeout=timeout)
+                                   stdin=subprocess.DEVNULL, timeout=timeout,
+                                   **winproc.no_window_kwargs())
             except (OSError, subprocess.SubprocessError):
                 failure = "Antigravity usage command failed or timed out"
             finally:

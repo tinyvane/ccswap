@@ -894,6 +894,18 @@ class MenuBarController:
         return True
 
     def open_log(self) -> None:
+        if sys.platform == "win32":
+            from ccswap.winproc import no_window_kwargs
+
+            if self.log_path.exists():
+                subprocess.run(
+                    ["explorer", f"/select,{self.log_path}"],
+                    check=False,
+                    **no_window_kwargs(),
+                )
+            else:
+                os.startfile(str(self.log_path.parent))
+            return
         # Reveal the log in Finder (-R); if it doesn't exist yet, open the dir.
         target = self.log_path if self.log_path.exists() else self.log_path.parent
         subprocess.run(["open", "-R", str(target)], check=False)

@@ -20,7 +20,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ccswap import spawn
+from ccswap import spawn, winproc
 from ccswap.paths import get_claude_config_home
 
 logger = logging.getLogger(__name__)
@@ -388,6 +388,7 @@ def is_codex_running() -> bool:
                 ["tasklist", "/FI", "IMAGENAME eq codex.exe", "/NH"],
                 capture_output=True,
                 timeout=5,
+                **winproc.no_window_kwargs(),
             )
             return b"codex.exe" in completed.stdout.lower()
         # pgrep -x matches the executable name exactly, so it won't fire on
