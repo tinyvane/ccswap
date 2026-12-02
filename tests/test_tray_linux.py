@@ -1,0 +1,660 @@
+"""Contract tests for the Linux StatusNotifierItem + DBusMenu shell and CLI dispatch."""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from ccswap import cli, linux_service, tray_linux as tray
+from ccswap.exceptions import ClaudeSwitchError
+from ccswap.menubar import MenuBarSettings
+from ccswap.menubar_classic import MenuRow
+from ccswap.menubar_controller import MenuBarController, ProviderState
+from ccswap.providers import PROVIDERS
+
+
+def _make_controller(
+    *,
+    settings: MenuBarSettings | None = None,
+    claude_adapted: dict | None = None,
+    codex_adapted: dict | None = None,
+    agy_adapted: dict | None = None,
+    threshold: int = 90,
+    attention: bool = False,
+):
+    settings = settings or MenuBarSettings()
+    states = {}
+    for pid, adapted in (("claude", claude_adapted), ("codex", codex_adapted), ("agy", agy_adapted)):
+        st = ProviderState(pid)
+        st.adapted = adapted
+        states[pid] = st
+
+    class _FakeController:
+        def __init__(self) -> None:
+            self.providers = PROVIDERS
+            self.states = states
+            self.settings = settings
+            self._threshold_val = threshold
+            self._attention = attention
+
+        def threshold(self) -> int:
+            return self._threshold_val
+
+        def health(self) -> tuple[str, bool]:
+            return (
+                ("⚠ Auto-switch stopped, click to restart · usage read just now", True)
+                if self._attention
+                else ("Auto-switch off · usage read just now", False)
+            )
+
+        def history(self) -> list[str]:
+            return []
+
+        def title_provider(self) -> str:
+            from ccswap.menubar import resolve_title_provider
+
+            actives = {
+                pid: s.adapted["active_usage"]
+                for pid, s in self.states.items()
+                if s.adapted and s.adapted.get("active_email") is not None
+            }
+            return resolve_title_provider(self.settings.title_provider, actives)
+
+        def title_label(self) -> str:
+            spec = self.providers.get(self.title_provider())
+            return spec.label if spec else "ccswap"
+
+        def payload(self) -> dict:
+            return {
+                "settings": {"threshold": self._threshold_val, "claudeIntegrations": {}},
+                "providers": [{"id": pid, "autoSwitch": None} for pid in PROVIDERS],
+                "update": {"version": "9.9.9", "busy": False},
+            }
+
+    return _FakeController()
+
+
+def _agy_usage(gem_5h=20.0, gem_7d=42.0, claude_7d=100.0, reset="2099-12-08T07:36:39Z"):
+    return {
+        "scoped": [
+            {
+                "name": "Gemini Models · weekly",
+                "group": "Gemini Models",
+                "bucket_id": "gemini-weekly",
+                "bucket_name": "Weekly Limit Remaining",
+                "window": "weekly",
+                "pct": gem_7d,
+                "resets_at": reset,
+            },
+            {
+                "name": "Gemini Models · 5h",
+                "group": "Gemini Models",
+                "bucket_id": "gemini-5h",
+                "bucket_name": "Five Hour Limit Remaining",
+                "window": "5h",
+                "pct": gem_5h,
+                "resets_at": reset,
+            },
+            {
+                "name": "Claude and GPT models · weekly",
+                "group": "Claude and GPT models",
+                "bucket_id": "3p-weekly",
+                "bucket_name": "Weekly Limit Remaining",
+                "window": "weekly",
+                "pct": claude_7d,
+                "resets_at": reset,
+            },
+        ]
+    }
+
+
+def test_tooltip_and_status_label_cover_all_providers():
+    claude = {
+        "active_email": "alice@example.com",
+        "active_alias": None,
+        "active_usage": {"five_hour": {"pct": 25}, "seven_day": {"pct": 50}},
+        "accounts": [],
+    }
+    codex = {
+        "active_email": "codex@example.com",
+        "active_alias": None,
+        "active_usage": {"five_hour": {"pct": 10}, "weekly": {"pct": 40}},
+        "accounts": [],
+    }
+    agy_state = {
+        "active_email": "gem@example.com",
+        "active_alias": None,
+        "active_usage": _agy_usage(gem_5h=20.0, gem_7d=42.0, claude_7d=100.0),
+        "accounts": [],
+    }
+    ctrl = _make_controller(claude_adapted=claude, codex_adapted=codex, agy_adapted=agy_state)
+    head, body = tray.tray_tooltip(ctrl, now=1000.0)
+    assert "alice" in head and "25%" in head and "50%" in head
+    body_lines = body.splitlines()
+    assert any("Codex:" in line and "5h 10%" in line and "7d 40%" in line for line in body_lines)
+    assert any("Gemini:" in line and "5h 20%" in line and "7d 42%" in line for line in body_lines)
+
+    # XAyatanaLabel omits the text icon glyph but carries live name and percentages.
+    lbl = tray.status_label(ctrl, now=1000.0)
+    assert "alice" in lbl and "25%" in lbl and "50%" in lbl
+    assert "⇄" not in lbl
+
+    # Attention prefixes warning glyph.
+    ctrl._attention = True
+    assert tray.status_label(ctrl, now=1000.0).startswith("⚠ ")
+
+    # Switching title_provider to agy moves agy to primary without duplicating it in body.
+    ctrl._attention = False
+    ctrl.settings.title_provider = "agy"
+    head_agy, body_agy = tray.tray_tooltip(ctrl, now=1000.0)
+    assert "gem" in head_agy
+    assert not any(line.startswith(("Antigravity:", "Gemini:")) for line in body_agy.splitlines())
+
+
+def test_title_provider_falls_back_when_default_claude_has_no_accounts():
+    agy_state = {
+        "active_email": "gem@example.com",
+        "active_alias": None,
+        "active_usage": _agy_usage(gem_5h=20.0, gem_7d=42.0, claude_7d=80.0),
+        "accounts": [],
+    }
+    ctrl = _make_controller(
+        settings=MenuBarSettings(title_provider="claude", title_pct="both"),
+        claude_adapted={"active_email": None, "active_usage": None, "accounts": []},
+        agy_adapted=agy_state,
+    )
+    lbl = tray.status_label(ctrl, now=1000.0)
+    assert "gem" in lbl and "20%" in lbl
+    # For Antigravity, the numeric icon badge tracks Gemini Models (42%), not maxed 3p buckets.
+    text, color, _ = tray.controller_icon_spec(ctrl, now=1000.0)
+    assert text == "42" and color == tray.GREEN
+
+
+@pytest.mark.parametrize(
+    "pct,threshold,expected_text,color",
+    [
+        (None, 90, "?", tray.GREY),
+        (0, 90, "0", tray.GREEN),
+        (69, 90, "69", tray.GREEN),
+        (70, 90, "70", tray.AMBER),
+        (89, 90, "89", tray.AMBER),
+        (90, 90, "90", tray.RED),
+        (99, 90, "99", tray.RED),
+        (100, 90, "!", tray.RED),
+        (110, 90, "!", tray.RED),
+    ],
+)
+def test_icon_spec_boundaries(pct, threshold, expected_text, color):
+    assert tray.icon_spec(pct, threshold) == (expected_text, color, False)
+
+
+@pytest.mark.parametrize(
+    "mode,expected_text",
+    [("off", "⇄"), ("5h", "30"), ("7d", "80"), ("both", "80")],
+)
+def test_controller_icon_spec_claude_windows(mode, expected_text):
+    ctrl = _make_controller(
+        settings=MenuBarSettings(title_provider="claude", title_pct=mode),
+        claude_adapted={
+            "active_email": "c@example.com",
+            "active_usage": {"five_hour": {"pct": 30}, "seven_day": {"pct": 80}},
+            "accounts": [],
+        },
+    )
+    assert tray.controller_icon_spec(ctrl, now=1000.0)[0] == expected_text
+
+
+def test_controller_icon_spec_passed_reset_rolls_to_unknown():
+    ctrl = _make_controller(
+        settings=MenuBarSettings(title_provider="claude", title_pct="7d"),
+        claude_adapted={
+            "active_email": "c@example.com",
+            "active_usage": {"seven_day": {"pct": 95, "resets_at": "1970-01-01T00:00:01+00:00"}},
+            "accounts": [],
+        },
+    )
+    assert tray.controller_icon_spec(ctrl, now=1000.0) == ("?", tray.GREY, False)
+
+
+def test_render_icon_pixmaps_argb32_shape_and_nonempty():
+    pixmaps = tray.render_icon_pixmaps(("45", tray.GREEN, False))
+    assert [p[:2] for p in pixmaps] == [[22, 22], [32, 32], [64, 64]]
+    for w, h, data in pixmaps:
+        assert isinstance(data, bytes)
+        assert len(data) == w * h * 4
+        # Non-transparent pixels and crisp white glyph pixels must both exist.
+        assert any(data[i] > 0 for i in range(0, len(data), 4))
+        assert any(
+            data[i] == 255 and data[i + 1] > 240 and data[i + 2] > 240 and data[i + 3] > 240
+            for i in range(0, len(data), 4)
+        )
+
+    # Distinct digits produce distinct icons; attention dot also changes the icon.
+    plain = tray.render_icon_pixmap(("45", tray.GREEN, False), 32)[2]
+    other = tray.render_icon_pixmap(("64", tray.GREEN, False), 32)[2]
+    attn = tray.render_icon_pixmap(("45", tray.GREEN, True), 32)[2]
+    assert plain != other and plain != attn
+
+
+def test_linux_menu_rows_keep_upgrade_and_filter_popover():
+    agy_adapted = {
+        "active_email": "g@example.com",
+        "active_usage": _agy_usage(),
+        "accounts": [
+            (1, "g@example.com", True, _agy_usage(), _agy_usage(), None, False, 1000.0, None, False)
+        ],
+    }
+    ctrl = _make_controller(agy_adapted=agy_adapted)
+    rows = tray.linux_menu_rows(ctrl)
+
+    def _flatten(items):
+        out = []
+        for item in items:
+            out.append(item)
+            out.extend(_flatten(item.children))
+        return out
+
+    flat = _flatten(rows)
+    labels = [r.label for r in flat]
+    assert any("Antigravity" in lbl for lbl in labels)
+    assert any("Gemini Models" in lbl for lbl in labels)
+    assert any(lbl == "Manage Antigravity" for lbl in labels)
+    # Popover is macOS WKWebView-only; must be filtered out on Linux.
+    assert not any(r.action == "set_display" and r.args == ("style", "popover") for r in flat)
+    # In-menu upgrade IS supported on Linux.
+    assert any(r.action == "start_upgrade" for r in flat)
+
+
+class _FakeVariant:
+    def __init__(self, signature: str, value):
+        self.signature = signature
+        self.value = value
+
+
+def test_dbus_menu_model_layout_properties_mnemonics_and_popup_deferral():
+    model = tray.DBusMenuModel()
+    rows = [
+        MenuRow("Header info"),
+        MenuRow("", separator=True),
+        MenuRow("1  alice_dev@example.com  5h 20%", action="switch_to", args=("claude", 1), state=True),
+        MenuRow(
+            "Settings",
+            children=(
+                MenuRow("Show account name", action="set_display", args=("show_account_name", False), state=False),
+            ),
+        ),
+        MenuRow("Quit", action="quit"),
+    ]
+    rev1 = model.publish(rows)
+    assert rev1 == 2
+
+    rev, root = model.get_layout(0, -1, [], _FakeVariant)
+    assert rev == rev1
+    root_id, root_props, children = root
+    assert root_id == 0
+    assert root_props["children-display"].value == "submenu"
+    assert len(children) == 5
+
+    # Inspect each child's encoded DBusMenu properties.
+    c_header, c_sep, c_acct, c_settings, c_quit = [c.value for c in children]
+    assert c_header[1]["enabled"].value is False
+    assert c_sep[1]["type"].value == "separator"
+    assert c_acct[1]["label"].value == "1  alice__dev@example.com  5h 20%"
+    assert c_acct[1]["enabled"].value is True
+    assert c_acct[1]["toggle-type"].value == "checkmark"
+    assert c_acct[1]["toggle-state"].value == 1
+    assert c_settings[1]["children-display"].value == "submenu"
+    assert len(c_settings[2]) == 1
+
+    # GetGroupProperties returns full properties for requested IDs.
+    grouped = model.get_group_properties([c_acct[0], c_quit[0]], [], _FakeVariant)
+    assert len(grouped) == 2
+    assert grouped[0][1]["label"].value == "1  alice__dev@example.com  5h 20%"
+    assert grouped[1][1]["label"].value == "Quit"
+
+    # Clicking an actionable item returns its MenuRow.
+    clicked, flushed = model.handle_event(c_acct[0], "clicked")
+    assert clicked is not None and clicked.action == "switch_to" and clicked.args == ("claude", 1)
+    assert flushed is None
+
+    # Opening the menu defers updates until closed (popup-safe).
+    assert model.handle_event(0, "opened") == (None, None)
+    assert model.publish([MenuRow("Updated", action="refresh")]) is None
+    assert model.about_to_show(0) is True
+
+    # Closing flushes the deferred layout and allocates fresh IDs.
+    old_quit_id = c_quit[0]
+    clicked2, flushed_rev = model.handle_event(0, "closed")
+    assert clicked2 is None and flushed_rev == rev1 + 1
+    _, new_root = model.get_layout(0, -1, [], _FakeVariant)
+    assert len(new_root[2]) == 1
+    assert new_root[2][0].value[0] > old_quit_id
+
+    # Root close (id=0) must clear nested submenu open state so updates never get stuck.
+    assert model.handle_event(0, "opened") == (None, None)
+    assert model.handle_event(999, "opened") == (None, None)
+    assert model.publish([MenuRow("After nested close", action="refresh")]) is None
+    _, flushed_nested = model.handle_event(0, "closed")
+    assert flushed_nested == rev1 + 2
+
+
+def test_activate_row_handles_confirm_quit_add_token_and_agy_actions():
+    ctrl = Mock()
+    ui = Mock()
+    quits = []
+
+    ui.confirm.return_value = False
+    row = MenuRow("1  g@example.com", action="remove", args=("agy", 1), confirm="Remove Antigravity account 1?")
+    assert tray._activate_row(ctrl, ui, row, lambda: quits.append(True)) is False
+    ctrl.remove.assert_not_called()
+
+    ui.confirm.return_value = True
+    assert tray._activate_row(ctrl, ui, row, lambda: quits.append(True)) is True
+    ctrl.remove.assert_called_once_with("agy", 1)
+
+    assert tray._activate_row(ctrl, ui, MenuRow("Quit", action="quit"), lambda: quits.append(True)) is True
+    assert quits == [True]
+
+    assert tray._activate_row(ctrl, ui, MenuRow("From current login", action="add_login", args=("agy",)), lambda: None) is True
+    ctrl.add_login.assert_called_once_with("agy")
+
+    ui.prompt.side_effect = ["user@example.com", "sk-ant-oat01-secret"]
+    assert tray._activate_row(ctrl, ui, MenuRow("From setup-token…", action="add_token"), lambda: None) is True
+    ctrl.add_token.assert_called_once_with("user@example.com", "sk-ant-oat01-secret")
+
+
+def test_linux_ui_dialogs_use_zenity_when_available(monkeypatch):
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if "--entry" in cmd:
+            return SimpleNamespace(returncode=0, stdout="secret-val\n")
+        return SimpleNamespace(returncode=0, stdout="")
+
+    monkeypatch.setattr(tray.shutil, "which", lambda name: "/usr/bin/zenity" if name == "zenity" else None)
+    monkeypatch.setattr(tray.subprocess, "run", fake_run)
+
+    ui = tray.LinuxUI()
+    assert ui.confirm("Remove account?", "Remove 1?", "Remove") is True
+    assert "--question" in calls[0] and "--no-markup" in calls[0]
+    assert ui.prompt("Add token", "Token:", secret=True) == "secret-val"
+    assert "--entry" in calls[1] and "--hide-text" in calls[1]
+
+
+def test_missing_dbus_fast_clean_error(monkeypatch):
+    monkeypatch.setitem(sys.modules, "dbus_fast", None)
+    monkeypatch.setitem(sys.modules, "dbus_fast.aio", None)
+    with pytest.raises(ClaudeSwitchError, match="requires 'dbus-fast'"):
+        tray.run(SimpleNamespace(backup_dir=Path("/tmp")))
+
+
+def test_second_instance_reports_distinct_exit(monkeypatch, tmp_path, capsys):
+    # Ensure dbus_fast import succeeds even if stubbed, then hold menubar.lock.
+    lock = tray._acquire_instance_lock(tmp_path)
+    assert lock is not None
+    try:
+        assert tray.run(SimpleNamespace(backup_dir=tmp_path)) == tray.EXIT_ALREADY_RUNNING
+        assert capsys.readouterr().out == "ccswap status bar is already running.\n"
+    finally:
+        lock.release()
+
+
+def test_controller_open_log_linux_uses_xdg_open(monkeypatch, tmp_path):
+    log = tmp_path / "claude-swap.log"
+    ctrl = MenuBarController(
+        SimpleNamespace(_logger=Mock(), _get_claude_config_path=lambda: tmp_path / ".claude.json"),
+        tmp_path,
+        log,
+        notify=lambda *a: None,
+        alert=lambda *a: None,
+        providers={},
+    )
+    monkeypatch.setattr("ccswap.menubar_controller.sys.platform", "linux")
+    popen_mock = Mock()
+    monkeypatch.setattr("ccswap.menubar_controller.subprocess.Popen", popen_mock)
+
+    # Missing file -> opens parent directory
+    ctrl.open_log()
+    assert popen_mock.call_args.args[0] == ["xdg-open", str(tmp_path)]
+
+    # Existing file -> opens log file
+    log.write_text("hi", encoding="utf-8")
+    ctrl.open_log()
+    assert popen_mock.call_args.args[0] == ["xdg-open", str(log)]
+
+
+@pytest.mark.parametrize("flag", [None, "--install-service", "--service-status", "--uninstall-service"])
+def test_linux_menubar_cli_dispatch(monkeypatch, capsys, flag):
+    fake = Mock(return_value=SimpleNamespace(_is_running_in_container=lambda: False))
+    monkeypatch.setattr(cli, "ClaudeAccountSwitcher", fake)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 1000, raising=False)
+    monkeypatch.setattr(sys, "argv", ["ccswap", "menubar"] + ([flag] if flag else []))
+    run_mock = Mock(return_value=0)
+    monkeypatch.setattr(tray, "run", run_mock)
+    result = dict(
+        label="ccswap-menubar.service",
+        installed=True,
+        enabled=True,
+        loaded=True,
+        state="running",
+        pid=4321,
+        was_loaded=True,
+        removed_unit=True,
+        unit="/home/u/.config/systemd/user/ccswap-menubar.service",
+        program=["/home/u/.local/bin/ccswap", "menubar"],
+    )
+    calls = {}
+    for name in ("install", "status", "uninstall"):
+        calls[name] = Mock(return_value=result)
+        monkeypatch.setattr(linux_service, name, calls[name])
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 0
+    if flag is None:
+        run_mock.assert_called_once_with(fake.return_value)
+        assert all(not call.called for call in calls.values())
+    else:
+        run_mock.assert_not_called()
+        expected = {
+            "--install-service": "install",
+            "--service-status": "status",
+            "--uninstall-service": "uninstall",
+        }[flag]
+        calls[expected].assert_called_once_with()
+        out = capsys.readouterr().out
+        if flag == "--uninstall-service":
+            assert "removed" in out
+        else:
+            assert "ccswap-menubar.service" in out
+
+
+def test_linux_already_running_exit_propagates(monkeypatch):
+    monkeypatch.setattr(cli, "ClaudeAccountSwitcher", Mock())
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 1000, raising=False)
+    monkeypatch.setattr(sys, "argv", ["ccswap", "menubar"])
+    monkeypatch.setattr(tray, "run", lambda switcher: tray.EXIT_ALREADY_RUNNING)
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 3
+
+
+def _run_linux_tray_harness(monkeypatch, tmp_path, *, quiesce_result=True, stop_result=True):
+    """Run tray_linux.run() against an in-memory fake D-Bus MessageBus and controller."""
+    events: list[tuple] = []
+    notifications: list[tuple] = []
+    started = threading.Event()
+    exported: dict[str, object] = {}
+
+    class _FakeBus:
+        def __init__(self, **kwargs):
+            self.connected = True
+            self.handlers = []
+            self.calls = []
+
+        async def connect(self):
+            return self
+
+        def export(self, path, iface):
+            exported[path] = iface
+
+        def add_message_handler(self, handler):
+            self.handlers.append(handler)
+
+        async def call(self, msg):
+            self.calls.append(msg)
+            if msg.member == "Notify":
+                notifications.append((msg.body[3], msg.body[4]))
+            from dbus_fast import MessageType
+
+            return SimpleNamespace(message_type=MessageType.METHOD_RETURN, body=[])
+
+        def disconnect(self):
+            self.connected = False
+
+    class _FakeController:
+        def __init__(self, switcher, backup_dir, log_path, *, notify, alert, on_interval_changed=None):
+            self.providers = PROVIDERS
+            self.states = {pid: ProviderState(pid) for pid in PROVIDERS}
+            self.settings = MenuBarSettings()
+            self._lock = threading.Lock()
+            self._calls = []
+            self._on_main = lambda fn, *a: fn(*a)
+
+        def start(self):
+            started.set()
+
+        def tick(self):
+            with self._lock:
+                calls, self._calls = self._calls, []
+            for fn, args in calls:
+                fn(*args)
+            return False
+
+        def refresh(self, *args):
+            events.append(("refresh", args))
+
+        def set_auto(self, pid, enabled):
+            events.append(("set_auto", pid, enabled))
+            return True
+
+        def quiesce(self, wait=60):
+            events.append(("quiesce", wait))
+            return quiesce_result
+
+        def stop(self, wait=0):
+            events.append(("stop", wait))
+            return stop_result
+
+        def threshold(self):
+            return 90
+
+        def health(self):
+            return ("Auto-switch off · usage read just now", False)
+
+        def history(self):
+            return []
+
+        def title_provider(self):
+            return "claude"
+
+        def title_label(self):
+            return "Claude Code"
+
+        def payload(self):
+            return {
+                "settings": {"threshold": 90, "claudeIntegrations": {}},
+                "providers": [{"id": pid, "autoSwitch": None} for pid in PROVIDERS],
+                "update": None,
+            }
+
+    import dbus_fast.aio
+
+    monkeypatch.setattr(dbus_fast.aio, "MessageBus", _FakeBus)
+    monkeypatch.setattr(tray, "MenuBarController", _FakeController)
+    switcher = SimpleNamespace(backup_dir=tmp_path)
+    return switcher, exported, started, events, notifications
+
+
+def _dbus_call(iface, method_name: str, *args):
+    """Invoke a dbus-fast @method() handler directly as MessageBus does."""
+    fn = next(m.fn for m in iface._get_methods(iface) if m.name == method_name)
+    return fn(iface, *args)
+
+
+def _find_dbus_item_id(menu_iface, predicate):
+    _rev, root = _dbus_call(menu_iface, "GetLayout", 0, -1, [])
+
+    def walk(node):
+        item_id, props, children = node
+        label = props.get("label").value if "label" in props else ""
+        if item_id != 0 and predicate(label, props):
+            return item_id
+        for child_var in children:
+            found = walk(child_var.value)
+            if found is not None:
+                return found
+        return None
+
+    return walk(root)
+
+
+def test_run_executes_accepted_set_auto_before_quit(monkeypatch, tmp_path):
+    from dbus_fast import Variant
+
+    switcher, exported, started, events, _ = _run_linux_tray_harness(monkeypatch, tmp_path)
+
+    def drive():
+        assert started.wait(timeout=5)
+        menu = exported[tray.MENU_PATH]
+        toggle_id = _find_dbus_item_id(menu, lambda lbl, _: lbl == "Auto-switch Claude Code accounts")
+        quit_id = _find_dbus_item_id(menu, lambda lbl, _: lbl == "Quit")
+        assert toggle_id is not None and quit_id is not None
+        _dbus_call(menu, "Event", toggle_id, "clicked", Variant("i", 0), 0)
+        _dbus_call(menu, "Event", quit_id, "clicked", Variant("i", 0), 0)
+
+    driver = threading.Thread(target=drive, daemon=True)
+    driver.start()
+    code = tray.run(switcher)
+    driver.join(timeout=5)
+
+    assert code == 0
+    assert ("set_auto", "claude", True) in events
+    assert events.index(("set_auto", "claude", True)) < events.index(("quiesce", tray.SHUTDOWN_DRAIN_SECONDS))
+    # Restart marker must be cleaned up on exit.
+    assert not (tmp_path / tray.RESTART_MARKER).exists()
+
+
+def test_run_quiesce_timeout_drains_engines_notifies_and_exits_nonzero(monkeypatch, tmp_path):
+    from dbus_fast import Variant
+
+    monkeypatch.setattr(tray, "SHUTDOWN_DRAIN_SECONDS", 1)
+    switcher, exported, started, events, notifications = _run_linux_tray_harness(
+        monkeypatch, tmp_path, quiesce_result=False, stop_result=True
+    )
+
+    def drive():
+        assert started.wait(timeout=5)
+        menu = exported[tray.MENU_PATH]
+        quit_id = _find_dbus_item_id(menu, lambda lbl, _: lbl == "Quit")
+        assert quit_id is not None
+        _dbus_call(menu, "Event", quit_id, "clicked", Variant("i", 0), 0)
+
+    driver = threading.Thread(target=drive, daemon=True)
+    driver.start()
+    code = tray.run(switcher)
+    driver.join(timeout=5)
+
+    assert code == tray.EXIT_QUIT_INCOMPLETE
+    assert ("quiesce", 1) in events
+    assert ("stop", 1) in events
+    assert any("Quit drain timed out" in title for title, _ in notifications)

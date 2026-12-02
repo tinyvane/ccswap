@@ -430,7 +430,21 @@ def _installed_version_on_disk() -> str | None:
 
 
 def _restart_services() -> None:
-    """Restart launchd services so they run the build just installed."""
+    """Restart installed background services so they run the build just installed."""
+    if sys.platform == "linux":
+        from ccswap import linux_service
+        from ccswap.exceptions import ClaudeSwitchError
+
+        try:
+            restarted = linux_service.restart_running()
+        except ClaudeSwitchError:
+            return
+        for label, ok in restarted.items():
+            if ok:
+                print(f"Restarting {label}.")
+            else:
+                print("Quit and reopen the status bar to use the new version.")
+        return
     if sys.platform != "darwin":
         return
     from ccswap import launch_agent

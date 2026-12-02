@@ -33,7 +33,7 @@
 - Shows every account's 5-hour, 7-day and Codex weekly usage with reset times in `ccswap list`. A `last read 2h ago (http-429)` line above an account's numbers means its latest check failed, and a row reading `?   reset <time>` (a bare `?` in the menu bar) is a window that has reset since the numbers were read.
 - `ccswap auto` switches to the account with the most quota left once the active one crosses 90%, before the rate limit hits.
 - `ccswap run 2` starts Claude Code as account 2 in one terminal only, so two accounts work in parallel.
-- A full-screen dashboard (`ccswap`) on macOS, Linux and Windows, and optional macOS menu bar and Windows tray apps.
+- A full-screen dashboard (`ccswap`) on macOS, Linux and Windows, and optional macOS menu bar, Windows tray and Linux status bar apps.
 - A [Raycast extension](https://www.raycast.com/errhythm/ccswap) that lists accounts with their usage and switches with one keystroke.
 - `--json` output and exit codes for scripts and cron.
 
@@ -77,6 +77,27 @@ Optional [five-hour window warming](docs/auto-switching.md#optional-five-hour-wi
 **Menu bar (macOS).** `ccswap menubar` puts every provider's usage one click away: switch or add accounts, pick a switch strategy, turn auto-switch on and change settings from the popover. `ccswap menubar --install-service` starts it at login. It needs the extra: `uv tool install --force "ccswap[menubar]"`. Prefer a plain text menu? Set `menubar.style` to `classic`.
 
 **System tray (Windows).** Install with `uv tool install --force "ccswap[menubar]"`, then run `ccswap menubar` or the windowless `ccswap-tray` launcher. The tray shares the classic menu's Claude Code, Codex and Antigravity accounts and quotas, including Gemini Models 5h/weekly and Claude & GPT quotas. Left-click refreshes; right-click opens account actions and percentage display settings. Antigravity uses Windows Credential Manager. Use `ccswap menubar --install-service` for login startup and crash supervision, `--service-status` to inspect it, and `--uninstall-service` to stop and remove it. Startup requires a non-editable installation outside the source tree and H: drive. If Windows Startup Apps has disabled `ccswap-tray`, enable it there. Logs are in `~/.claude-swap-backup/tray.log` and `tray.stdout.log`.
+
+**Status bar (Ubuntu / Linux).** Works on Ubuntu GNOME (via the built-in `ubuntu-appindicators` extension, X11 and Wayland) as well as KDE Plasma, XFCE, Waybar and other StatusNotifierItem panels, with no GTK/PyGObject C-extension build required:
+
+```bash
+# Install from PyPI (or from a local clone: uv tool install --force "./path/to/ccswap[menubar]")
+uv tool install --force "ccswap[menubar]"
+
+# Run in the foreground
+ccswap menubar
+
+# Or run directly inside a cloned repo
+cd /path/to/ccswap
+uv run --extra menubar ccswap menubar
+
+# Install as a systemd --user service (starts on graphical login and restarts on crash)
+ccswap menubar --install-service
+ccswap menubar --service-status
+ccswap menubar --uninstall-service
+```
+
+The indicator shows a color-coded numeric usage badge icon (`0`–`99`, `!`, `?`, `⇄`) plus live account and usage text in Ubuntu's top bar (`XAyatanaLabel`), with the full classic dropdown menu (Claude Code, Codex and Antigravity accounts, switching, auto-switch toggles, display settings, switch history and in-menu upgrades). Antigravity uses Linux Secret Service (`org.freedesktop.secrets`, e.g. GNOME Keyring / KWallet). Middle-click or double-click refreshes immediately. Desktop notifications go over `org.freedesktop.Notifications`; dialogs use `zenity` (pre-installed on Ubuntu Desktop), `kdialog` or `tkinter`. Service logs live in `journalctl --user -u ccswap-menubar.service`, and `ccswap upgrade` restarts a running service cleanly via `SIGUSR1`.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/errhythm/ccswap/main/assets/menubar-popover.png" width="360" alt="ccswap menu bar popover: Claude Code, Codex and Antigravity cards, each with a usage ring and a Switch button per account">

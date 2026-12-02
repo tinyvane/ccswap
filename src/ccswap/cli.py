@@ -1841,6 +1841,39 @@ def _menubar_service(args) -> int:
             warning("Startup is disabled in Windows Startup Apps. Enable ccswap-tray there.")
         return 0
 
+    if sys.platform == "linux":
+        from ccswap import linux_service
+
+        if args.install_service:
+            result = linux_service.install()
+            print(f"Status bar service installed ({result['label']}): {result['state']}.")
+            print(f"  unit: {result['unit']}")
+            print(f"  logs: journalctl --user -u {result['label']}")
+            print(
+                dimmed(
+                    "It starts at graphical login from now on. `ccswap upgrade` restarts it "
+                    "on the new build."
+                )
+            )
+            return 0
+        if args.uninstall_service:
+            result = linux_service.uninstall()
+            if result["was_loaded"] or result["removed_unit"]:
+                print("Status bar service removed.")
+            else:
+                print("Status bar service was not installed.")
+            return 0
+        result = linux_service.status()
+        if not result["installed"] and not result["loaded"]:
+            print("Status bar service is not installed.")
+            print(dimmed("Install it with: ccswap menubar --install-service"))
+            return 0
+        pid = f" (pid {result['pid']})" if result["pid"] else ""
+        print(f"Status bar service: {result['state']}{pid}")
+        print(f"  unit: {result['unit']}")
+        print(f"  logs: journalctl --user -u {result['label']}")
+        return 0
+
     from ccswap import launch_agent
 
     if args.install_service:
@@ -2060,8 +2093,8 @@ Commands:
   %(prog)s import-usage <path>        adopt usage another machine read (list --json)
   %(prog)s tui                        interactive dashboard (also: bare %(prog)s)
   %(prog)s watch                      dashboard, opened on the live watch page
-  %(prog)s menubar                    macOS menu bar / Windows tray app
-  %(prog)s menubar --install-service  start at login (macOS / Windows)
+  %(prog)s menubar                    macOS menu bar / Windows & Linux status bar app
+  %(prog)s menubar --install-service  start at login (macOS / Windows / Linux)
   %(prog)s auto --install-service     keep auto-switch running via launchd
   %(prog)s upgrade                    self-upgrade to latest
   %(prog)s purge                      remove all ccswap data
@@ -2221,20 +2254,20 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         action="store_true",
         help=(
             "With 'menubar': install login startup and crash supervision "
-            "for the menu bar / tray (macOS / Windows)"
+            "for the menu bar / tray (macOS / Windows / Linux)"
         ),
     )
     parser.add_argument(
         "--uninstall-service",
         action="store_true",
-        help="With 'menubar': stop and remove login startup (macOS / Windows)",
+        help="With 'menubar': stop and remove login startup (macOS / Windows / Linux)",
     )
     parser.add_argument(
         "--service-status",
         action="store_true",
         help=(
             "With 'menubar': report whether the service is installed "
-            "and running (macOS / Windows)"
+            "and running (macOS / Windows / Linux)"
         ),
     )
 
@@ -2542,13 +2575,17 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
 
             sys.exit(tui_run(switcher, start="watch", mouse=not args.no_mouse))
         elif args.menubar:
-            if sys.platform not in ("darwin", "win32"):
-                error("The menu bar is only available on macOS and Windows.")
+            if sys.platform not in ("darwin", "win32", "linux"):
+                error("The menu bar is only available on macOS, Windows, and Linux.")
                 sys.exit(1)
             if args.install_service or args.uninstall_service or args.service_status:
                 sys.exit(_menubar_service(args))
             if sys.platform == "win32":
                 from ccswap.tray_windows import run as tray_run
+
+                sys.exit(tray_run(switcher))
+            if sys.platform == "linux":
+                from ccswap.tray_linux import run as tray_run
 
                 sys.exit(tray_run(switcher))
             # menubar is import-safe without the extra; a missing rumps

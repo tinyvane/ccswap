@@ -16,7 +16,7 @@ from datetime import datetime
 from collections.abc import Callable
 from pathlib import Path
 
-from ccswap import macos_keychain, paths, spawn, usage_history, windows_cred, winproc
+from ccswap import linux_secret, macos_keychain, paths, spawn, usage_history, windows_cred, winproc
 from ccswap.exceptions import ClaudeSwitchError
 from ccswap.fsutil import atomic_write_text
 from ccswap.json_output import SCHEMA_VERSION, usage_row_fields
@@ -296,8 +296,11 @@ class AgyAccountSwitcher:
         if any(os.environ.get(key) for key in _SSH_KEYS):
             credential = Credential.parse(_json_file(fallback)) if fallback.exists() else None
             return NativeLogin("file", credential)
-        if sys.platform not in ("darwin", "win32"):
-            raise AgyError("Native Antigravity switching requires macOS Keychain, Windows Credential Manager, or an SSH file backend")
+        if sys.platform not in ("darwin", "win32", "linux"):
+            raise AgyError(
+                "Native Antigravity switching requires macOS Keychain, Windows Credential Manager, "
+                "Linux Secret Service, or an SSH file backend"
+            )
         marker = fallback.parent / "cache/antigravity-keyring-unavailable"
         if marker.exists():
             raise AgyError("Antigravity native backend is ambiguous; keyring-unavailable marker exists")
@@ -307,6 +310,12 @@ class AgyAccountSwitcher:
                 raw = windows_cred.get_password(_SERVICE, _ACCOUNT)
             except windows_cred.CRED_ERRORS:
                 raise AgyError("Cannot read Antigravity Windows Credential Manager") from None
+        elif sys.platform == "linux":
+            backend, backend_name = "secretservice", "Linux Secret Service"
+            try:
+                raw = linux_secret.get_password(_SERVICE, _ACCOUNT)
+            except linux_secret.SECRET_ERRORS:
+                raise AgyError("Cannot read Antigravity Linux Secret Service") from None
         else:
             backend, backend_name = "keychain", "Keychain"
             try:
@@ -355,9 +364,16 @@ class AgyAccountSwitcher:
                 self._write(Path.home() / _RELATIVE_AUTH, target.document)
             elif original.backend == "wincred":
                 windows_cred.set_password(_SERVICE, _ACCOUNT, _encode(target.document))
+            elif original.backend == "secretservice":
+                linux_secret.set_password(_SERVICE, _ACCOUNT, _encode(target.document))
             else:
                 macos_keychain.set_password(_SERVICE, _ACCOUNT, _encode(target.document))
-        except (AgyError, *macos_keychain.KEYCHAIN_ERRORS, *windows_cred.CRED_ERRORS):
+        except (
+            AgyError,
+            *macos_keychain.KEYCHAIN_ERRORS,
+            *windows_cred.CRED_ERRORS,
+            *linux_secret.SECRET_ERRORS,
+        ):
             failed = True
         try:
             observed = self._native()
