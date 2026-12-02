@@ -401,3 +401,196 @@ def test_windows_already_running_exit_propagates(monkeypatch):
     with pytest.raises(SystemExit) as exc:
         cli.main()
     assert exc.value.code == 3
+
+
+def _run_tray_harness(monkeypatch, tmp_path, *, quiesce_result=True, stop_result=True):
+    """Run tray.run() with an in-memory fake pystray and fake MenuBarController."""
+    events: list[tuple] = []
+    notifications: list[tuple] = []
+    started = threading.Event()
+    stop_icon = threading.Event()
+
+    class _FakeMenuItem:
+        def __init__(self, text, action, **kwargs):
+            self.text = text
+            self.action = action
+            self.kwargs = kwargs
+
+    class _FakeMenu:
+        SEPARATOR = object()
+
+        def __init__(self, *items):
+            self._items = items
+
+        def __iter__(self):
+            if len(self._items) == 1 and callable(self._items[0]):
+                return iter(self._items[0]())
+            return iter(self._items)
+
+    class _FakeIcon:
+        def __init__(self, name, icon, title):
+            self.name = name
+            self.icon = icon
+            self.title = title
+            self.menu = None
+            self.visible = False
+
+        def _on_notify(self, wparam, lparam):
+            return None
+
+        def _update_menu(self):
+            return None
+
+        def update_menu(self):
+            self._update_menu()
+
+        def remove_notification(self):
+            return None
+
+        def notify(self, message, title):
+            notifications.append((title, message))
+
+        def stop(self):
+            stop_icon.set()
+
+        def run(self, setup=None):
+            if setup is not None:
+                setup(self)
+            stop_icon.wait(timeout=5)
+
+    created_icon: list[_FakeIcon] = []
+
+    class _FakePystray:
+        Menu = _FakeMenu
+        MenuItem = _FakeMenuItem
+
+        class Icon(_FakeIcon):
+            def __init__(self, name, icon, title):
+                super().__init__(name, icon, title)
+                created_icon.append(self)
+
+    class _FakeController:
+        def __init__(self, switcher, backup_dir, log_path, *, notify, alert, on_interval_changed=None):
+            self.providers = PROVIDERS
+            self.states = {pid: ProviderState(pid) for pid in PROVIDERS}
+            self.settings = MenuBarSettings()
+            self._lock = threading.Lock()
+            self._calls = []
+            self._on_main = lambda fn, *a: fn(*a)
+
+        def start(self):
+            started.set()
+
+        def tick(self):
+            with self._lock:
+                calls, self._calls = self._calls, []
+            for fn, args in calls:
+                fn(*args)
+            return False
+
+        def refresh(self, *args):
+            events.append(("refresh", args))
+
+        def set_auto(self, pid, enabled):
+            events.append(("set_auto", pid, enabled))
+            return True
+
+        def quiesce(self, wait=60):
+            events.append(("quiesce", wait))
+            return quiesce_result
+
+        def stop(self, wait=0):
+            events.append(("stop", wait))
+            return stop_result
+
+        def threshold(self):
+            return 90
+
+        def health(self):
+            return ("Auto-switch off · usage read just now", False)
+
+        def history(self):
+            return []
+
+        def title_provider(self):
+            return "claude"
+
+        def payload(self):
+            return {
+                "settings": {"threshold": 90, "claudeIntegrations": {}},
+                "providers": [{"id": pid, "autoSwitch": None} for pid in PROVIDERS],
+                "update": None,
+            }
+
+    monkeypatch.setitem(sys.modules, "pystray", _FakePystray)
+    monkeypatch.setitem(sys.modules, "PIL", SimpleNamespace())
+    monkeypatch.setattr(tray, "_render_icon", lambda spec: spec)
+    monkeypatch.setattr(tray, "MenuBarController", _FakeController)
+    monkeypatch.setattr(tray.windows_service, "acquire_mutex", lambda name: 1234)
+    monkeypatch.setattr(tray.windows_service, "release_mutex", lambda handle: None)
+    monkeypatch.delenv(tray.windows_service.QUIT_EVENT_ENV, raising=False)
+
+    switcher = SimpleNamespace(backup_dir=tmp_path)
+    return switcher, created_icon, started, events, notifications
+
+
+def _find_menu_item(menu, predicate):
+    for item in menu:
+        if item is getattr(menu, "SEPARATOR", None) or not hasattr(item, "text"):
+            continue
+        if predicate(item):
+            return item
+        if hasattr(item.action, "__iter__"):
+            found = _find_menu_item(item.action, predicate)
+            if found is not None:
+                return found
+    return None
+
+
+def test_run_executes_accepted_set_auto_before_quit(monkeypatch, tmp_path):
+    switcher, created_icon, started, events, _ = _run_tray_harness(monkeypatch, tmp_path)
+    result = []
+
+    def drive():
+        assert started.wait(timeout=5)
+        icon = created_icon[0]
+        toggle = _find_menu_item(icon.menu, lambda it: it.text == "Auto-switch Claude Code accounts")
+        quit_item = _find_menu_item(icon.menu, lambda it: it.text == "Quit")
+        assert toggle is not None and quit_item is not None
+        # Click toggle immediately followed by Quit on the same UI thread
+        toggle.action(icon, toggle)
+        quit_item.action(icon, quit_item)
+
+    driver = threading.Thread(target=drive, daemon=True)
+    driver.start()
+    result.append(tray.run(switcher))
+    driver.join(timeout=5)
+
+    assert result == [0]
+    assert ("set_auto", "claude", True) in events
+    assert events.index(("set_auto", "claude", True)) < events.index(("quiesce", tray.SHUTDOWN_DRAIN_SECONDS))
+
+
+def test_run_quiesce_timeout_drains_engines_notifies_and_exits_nonzero(monkeypatch, tmp_path):
+    monkeypatch.setattr(tray, "SHUTDOWN_DRAIN_SECONDS", 1)
+    switcher, created_icon, started, events, notifications = _run_tray_harness(
+        monkeypatch, tmp_path, quiesce_result=False, stop_result=True
+    )
+
+    def drive():
+        assert started.wait(timeout=5)
+        icon = created_icon[0]
+        quit_item = _find_menu_item(icon.menu, lambda it: it.text == "Quit")
+        assert quit_item is not None
+        quit_item.action(icon, quit_item)
+
+    driver = threading.Thread(target=drive, daemon=True)
+    driver.start()
+    code = tray.run(switcher)
+    driver.join(timeout=5)
+
+    assert code == 1
+    assert ("quiesce", 1) in events
+    assert ("stop", 1) in events
+    assert any("Quit drain timed out" in title for title, _ in notifications)
+

@@ -23,6 +23,7 @@ from ccswap.menubar_controller import MenuBarController
 
 logger = logging.getLogger("ccswap.tray")
 EXIT_ALREADY_RUNNING = windows_service.EXIT_ALREADY_RUNNING
+SHUTDOWN_DRAIN_SECONDS = 60
 GREY = (110, 118, 129)
 GREEN = (35, 145, 80)
 AMBER = (190, 125, 20)
@@ -346,17 +347,26 @@ def run(switcher):
         def quiesce():
             nonlocal drained
             with state_lock:
-                if not controller.quiesce(wait=60):
-                    logger.warning("Tray quit drain timed out after 60s; exiting anyway")
+                if not controller.quiesce(wait=SHUTDOWN_DRAIN_SECONDS):
+                    logger.warning(
+                        "Tray quit drain timed out after %ss; waiting for engines to stop",
+                        SHUTDOWN_DRAIN_SECONDS,
+                    )
                     try:
                         ui.notify(
                             "ccswap",
                             "Quit drain timed out",
-                            "An account operation did not finish within 60s. Run `ccswap list` to check account state.",
+                            f"An account operation did not finish within {SHUTDOWN_DRAIN_SECONDS}s. "
+                            "Run `ccswap list` to check account state.",
                         )
                     except Exception:
                         logger.exception("Could not display the quit-timeout notification")
-                    controller.stop(wait=0)
+                    if not controller.stop(wait=SHUTDOWN_DRAIN_SECONDS):
+                        logger.warning(
+                            "Tray auto-switch engines did not stop within %ss",
+                            SHUTDOWN_DRAIN_SECONDS,
+                        )
+                    failed.append(True)
                 drained = True
 
         def shutdown():
@@ -375,23 +385,23 @@ def run(switcher):
                 if closing.is_set():
                     return
                 closing.set()
-                # FIFO: all already accepted manual credential operations
-                # finish before refresh workers and engines are joined.
+                # FIFO: all already accepted manual operations and settings
+                # writes finish before refresh workers and engines are joined.
                 executor.submit(shutdown)
             wake.set()
 
-        _TICKER_ACTIONS = frozenset(
-            {"refresh", "set_display", "set_auto", "restart_engine", "set_threshold"}
+        _STATE_LOCK_ACTIONS = frozenset(
+            {"set_display", "set_auto", "restart_engine", "set_threshold"}
         )
-
-        def _run_on_ticker(row):
-            getattr(controller, row.action)(*row.args)
-            menu_dirty.set()
 
         def action_worker(row):
             try:
-                if row.action in _TICKER_ACTIONS:
-                    controller._on_main(_run_on_ticker, row)
+                if row.action == "refresh":
+                    controller._on_main(controller.refresh, *row.args)
+                elif row.action in _STATE_LOCK_ACTIONS:
+                    with state_lock:
+                        if _activate_row(controller, ui, row, request_quit):
+                            menu_dirty.set()
                 else:
                     if _activate_row(controller, ui, row, request_quit):
                         menu_dirty.set()
