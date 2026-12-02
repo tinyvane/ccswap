@@ -61,6 +61,7 @@ menubar = [
     "rumps>=0.4.0; sys_platform == 'darwin'",  # classic text menu only
     "pystray>=0.19.5,<0.20; sys_platform == 'win32'",
     "Pillow>=10.1; sys_platform == 'win32'",
+    "dbus-fast>=2.0; sys_platform == 'linux'",
 ]
 
 [project.urls]

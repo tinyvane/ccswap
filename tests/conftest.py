@@ -561,6 +561,19 @@ def block_real_keychain(request, monkeypatch):
             "delete_password",
             lambda service, account: win_store.data.pop((service, account), None) is not None,
         )
+    try:
+        from ccswap import linux_secret as _linux_secret
+    except ImportError:
+        _linux_secret = None
+    if _linux_secret is not None:
+        linux_store = _KeychainStore()
+        monkeypatch.setattr(_linux_secret, "get_password", linux_store.get_password)
+        monkeypatch.setattr(_linux_secret, "set_password", linux_store.set_password)
+        monkeypatch.setattr(
+            _linux_secret,
+            "delete_password",
+            lambda service, account: linux_store.data.pop((service, account), None) is not None,
+        )
     yield store
 
 

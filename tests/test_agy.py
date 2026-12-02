@@ -169,7 +169,7 @@ def test_empty_inventory_cross_platform_never_reads_native(provider, monkeypatch
 
 
 def test_unsupported_platform_mutation_fails(provider, monkeypatch):
-    monkeypatch.setattr(agy.sys, "platform", "linux")
+    monkeypatch.setattr(agy.sys, "platform", "freebsd")
     with pytest.raises(agy.AgyError, match="macOS"):
         provider.add_account()
 
