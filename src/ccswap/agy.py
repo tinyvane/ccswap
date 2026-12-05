@@ -17,6 +17,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from ccswap import linux_secret, macos_keychain, paths, spawn, usage_history, windows_cred, winproc
+from ccswap.settings import load_ui_settings
 from ccswap.exceptions import ClaudeSwitchError
 from ccswap.fsutil import atomic_write_text
 from ccswap.json_output import SCHEMA_VERSION, usage_row_fields
@@ -239,6 +240,10 @@ class AgyAccountSwitcher:
             emails.add(account["email"])
         return data
 
+    @property
+    def _stale_fallback_path(self) -> Path:
+        return self.backup_dir / "stale-fallback.json"
+
     def _credential_path(self, number: str) -> Path:
         return self.backup_dir / f"account-{number}.json"
 
@@ -338,10 +343,25 @@ class AgyAccountSwitcher:
             credential = Credential.parse(document)
         if fallback.exists():
             file_credential = Credential.parse(_json_file(fallback))
-            if credential is None or file_credential.document != credential.document:
+            if (
+                credential is None
+                or file_credential.email != credential.email
+                or file_credential.document["token"]["refresh_token"]
+                != credential.document["token"]["refresh_token"]
+            ):
                 raise AgyError(f"Antigravity {backend_name} and fallback file conflict")
-            # A stale duplicate would become active if the native backend later failed.
-            raise AgyError(f"Antigravity has both {backend_name} and fallback credentials; backend is ambiguous")
+            # Same login as the native store: agy leaves this behind after one failed
+            # native-store save and never removes it. Left in place it would become
+            # active after a switch if the native store ever failed, so keep a private
+            # copy and remove it.
+            self._write(self._stale_fallback_path, file_credential.document)
+            # agy shares no lock with ccswap; never delete a login it wrote since.
+            if fallback.exists() and _json_file(fallback) != file_credential.document:
+                raise AgyError(f"Antigravity {backend_name} and fallback file conflict")
+            try:
+                fallback.unlink(missing_ok=True)
+            except OSError:
+                raise AgyError("Cannot move aside the stale Antigravity fallback file") from None
         return NativeLogin(backend, credential)
 
     @staticmethod
@@ -445,10 +465,16 @@ class AgyAccountSwitcher:
             number = self._resolve(identifier, data)
             if not assume_yes and input(f"Remove saved Antigravity account {number}? [y/N] ").lower() != "y":
                 return
-            del data["accounts"][number]
+            email = data["accounts"].pop(number)["email"]
             self._write(self.sequence_file, data)
             for path in (self._credential_path(number), self.backup_dir / f"usage-{number}.json"):
                 path.unlink(missing_ok=True)
+            stale = self._stale_fallback_path
+            try:  # the set-aside fallback may hold this account's login too
+                if stale.exists() and Credential.parse(_json_file(stale)).email == email:
+                    stale.unlink()
+            except (AgyError, OSError):
+                pass
         print(f"Removed saved Antigravity account {number}")
 
     def set_account_standby(self, identifier: str, standby: bool) -> tuple[str, str]:
@@ -532,12 +558,13 @@ class AgyAccountSwitcher:
         if not payload["accounts"]:
             print("No managed Antigravity accounts")
         else:
+            mode = load_ui_settings(self.backup_dir.parent).effective_quota_display
             for account in payload["accounts"]:
                 marker = " ● active" if account["active"] else ""
                 marker += " (standby)" if account["standby"] else ""
                 print(f"{account['number']:>2}  {account['email']}  [Antigravity]{marker}")
                 for window in (account["usage"] or account.get("lastGoodUsage") or {}).get("scoped", []):
-                    print(f"    {window['name']}: {window['pct']:.0f}% used")
+                    print(f"    {window['name']}: {mode.label(window['pct'])}")
                 if account["error"]:
                     print(f"    {account['error']}")
         return payload
@@ -942,10 +969,11 @@ class AgyAccountSwitcher:
         elif not snapshot.accounts:
             print("No managed Antigravity accounts")
         else:
+            mode = load_ui_settings(self.backup_dir.parent).effective_quota_display
             for account in snapshot.accounts:
                 print(f"{account.number}  {account.email}")
                 for window in (account.usage.last_good or {}).get("scoped", []):
-                    print(f"  {window['name']}: {window['pct']:.0f}% used; resets {window['resets_at']}")
+                    print(f"  {window['name']}: {mode.label(window['pct'])}; resets {window['resets_at']}")
                 if account.usage.last_error:
                     print(f"  {account.usage.last_error}")
         return payload

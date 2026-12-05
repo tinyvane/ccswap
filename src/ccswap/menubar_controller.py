@@ -15,7 +15,7 @@ Payload (``build_payload``), pushed to the popover page as JSON::
      "health": {"label": str, "attention": bool},
      "title": {"setting": str, "resolved": str, "text": str},
      "settings": {"style", "titleProvider", "titlePct", "showAccountName",
-                  "titleScoped", "refreshInterval", "threshold", "strategy",
+                  "titleScoped", "refreshInterval", "launchAtLogin", "threshold", "strategy",
                   "claudeIntegrations": {"statusline": bool, "mod": bool}},
      "history": [str, ...],                  # Claude switch log lines
      "providers": [
@@ -45,8 +45,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
 
-from ccswap import oauth, subscription
-from ccswap.exceptions import ClaudeSwitchError, CredentialReadError
+from ccswap import launch_agent, oauth, subscription
+from ccswap.exceptions import ClaudeSwitchError, CredentialReadError, LockError
 from ccswap.json_output import provider_entry, usage_row_fields
 from ccswap.menubar import (
     EMPTY_SNAPSHOT,
@@ -66,7 +66,7 @@ from ccswap.menubar import (
     resolve_title_provider,
     should_surface_engine_error,
 )
-from ccswap.settings import TITLE_PCT_CHOICES, load_settings, parse_model_names, set_setting
+from ccswap.settings import TITLE_PCT_CHOICES, load_settings, load_ui_settings, parse_model_names, set_setting, settings_stamp
 from ccswap.snapshot_source import SnapshotSource
 from ccswap.switcher import SENTINEL_NOTES, USAGE_RELOGIN_REQUIRED
 
@@ -199,9 +199,12 @@ class MenuBarController:
         self.last_switch_changed = True  # False when the last rotate kept the same account
         self._logger = getattr(claude_switcher, "_logger", None) or logging.getLogger("ccswap")
         self.settings = MenuBarSettings.load(backup_root)
+        self._quota_stamp = settings_stamp(backup_root)
+        self.quota_display = load_ui_settings(backup_root).effective_quota_display
         self.states: dict[str, ProviderState] = {}
         self._sources: dict[str, SnapshotSource] = {}
         self._watch: dict[str, tuple] = {}  # pid -> (path, changed(adapted), last mtime)
+        self._roster_watch: dict[str, tuple] = {}  # pid -> (roster file, mtime at last refresh)
         self._lock = threading.Lock()
         self._results: list = []  # worker -> main: (pid, snapshot | None, error | None)
         self._events: list = []  # engine threads -> main: (pid, event)
@@ -233,11 +236,15 @@ class MenuBarController:
             if pid in WATCHERS:
                 path, changed = WATCHERS[pid](state.switcher)
                 self._watch[pid] = (path, changed, self._mtime(path))
+            roster = getattr(state.switcher, "sequence_file", None)
+            if roster is not None:
+                self._roster_watch[pid] = (roster, self._mtime(roster))
         except Exception as e:  # one provider failing must not take the others down
             self._logger.warning("%s unavailable: %s", spec.label, e)
             state.switcher, state.error = None, str(e)
             self._sources.pop(pid, None)
             self._watch.pop(pid, None)
+            self._roster_watch.pop(pid, None)
         return state
 
     @staticmethod
@@ -306,6 +313,9 @@ class MenuBarController:
             if state is None or state.switcher is None or state.refreshing:
                 continue  # in-flight guard: a provider's pacing state has one writer
             state.refreshing = True
+            if pid in self._roster_watch:  # this refresh reads the roster as it is now
+                path, _ = self._roster_watch[pid]
+                self._roster_watch[pid] = (path, self._mtime(path))
             self._track(self._spawn(self._worker, pid, full))
 
     def _worker(self, pid: str, full: bool) -> None:
@@ -359,6 +369,12 @@ class MenuBarController:
             self._restart_asked = False
             self._restart_after_update("the new version")
         changed = self._apply_results() or bool(calls)
+        stamp = settings_stamp(self.backup_root)
+        if stamp != self._quota_stamp:
+            self._quota_stamp = stamp
+            mode = load_ui_settings(self.backup_root).effective_quota_display
+            changed = changed or mode != self.quota_display
+            self.quota_display = mode
         note, self._claude_note = self._claude_note, None
         if note is not None:
             ok, message = note
@@ -378,6 +394,8 @@ class MenuBarController:
             changed = True
         for pid in list(self._watch):
             self._detect_active_change(pid)
+        for pid in list(self._roster_watch):
+            self._detect_roster_change(pid)
         changed |= self._drain_events()
         health = self.health()
         if health != self._last_health:
@@ -417,6 +435,17 @@ class MenuBarController:
         if changed(state.adapted or EMPTY_SNAPSHOT):
             self.refresh(pid)
 
+    def _detect_roster_change(self, pid: str) -> None:
+        # A CLI alias, enable/disable or standby edit writes only the roster
+        # file, which the active-account watch never looks at.
+        state = self.states[pid]
+        if state.refreshing or state.switcher is None:
+            return
+        path, last = self._roster_watch[pid]
+        mtime = self._mtime(path)
+        if mtime != 0.0 and mtime != last:
+            self.refresh(pid)
+
     def health(self) -> tuple[str, bool]:
         claude = self.states.get("claude")
         adapted = (claude.adapted if claude else None) or EMPTY_SNAPSHOT
@@ -447,6 +476,7 @@ class MenuBarController:
             alias=adapted.get("active_alias"),
             attention=self.health()[1],
             icon=icon,
+            mode=self.quota_display,
         )
 
     def title_label(self) -> str:
@@ -471,10 +501,10 @@ class MenuBarController:
         except Exception:
             return "best"
 
-    def threshold(self) -> int:
+    def threshold(self) -> float:
         """Current auto-switch threshold from core settings (0 when unreadable)."""
         try:
-            return int(load_settings(self.backup_root).threshold)
+            return load_settings(self.backup_root).threshold
         except Exception:
             return 0
 
@@ -520,6 +550,8 @@ class MenuBarController:
         error = None
         try:
             engine.run_loop()
+        except LockError as e:  # another engine runs this provider
+            error = str(e)
         except Exception as e:
             error = f"{type(e).__name__}: {e}"
             self._logger.debug("%s auto-switch engine crashed", pid, exc_info=True)
@@ -561,7 +593,7 @@ class MenuBarController:
             elif kind == "account-quarantined":
                 self.notify(APP, "Account quarantined", ev.human())
             elif kind == "waste-warning":
-                self.notify(APP, "Quota about to go unused", ev.human())
+                self.notify(APP, "Quota about to go unused", ev.human(self.quota_display))
             elif kind == "config-warning":
                 self.notify(APP, "Configuration warning", ev.human())
             elif kind == "error":
@@ -581,7 +613,7 @@ class MenuBarController:
                     self.notify(
                         APP,
                         f"{own}auto-switch stopped" if own else "Auto-switch stopped",
-                        f"{state.engine_failure}. Open the menu to restart it.",
+                        f"{state.engine_failure.rstrip('.')}. Open the menu to restart it.",
                     )
                     self.refresh(pid)  # display fetching resumes on its own
             else:
@@ -844,11 +876,29 @@ class MenuBarController:
 
     def set_threshold(self, pct: float) -> bool:
         try:
-            set_setting(self.backup_root, "autoswitch.threshold", str(int(pct)))
+            set_setting(self.backup_root, "autoswitch.threshold", str(pct))
         except Exception as e:
             self.alert(APP, f"Couldn't set threshold: {e}")
             return False
         self._restart_running_engines()  # the shared setting applies immediately
+        return True
+
+    def set_quota_display(self, value: str) -> bool:
+        return self._save_quota_preference("ui.quotaDisplay", value)
+
+    def toggle_quota_label(self, word: str) -> bool:
+        if word not in ("used", "left"):
+            return False
+        labels = load_ui_settings(self.backup_root).quota_labels
+        return self._save_quota_preference("ui.quotaLabels", labels.toggle(word).value)
+
+    def _save_quota_preference(self, key: str, value: str) -> bool:
+        try:
+            set_setting(self.backup_root, key, value)
+        except (ClaudeSwitchError, OSError) as exc:
+            self.alert(APP, f"Couldn't save quota display: {exc}")
+            return False
+        self.quota_display = load_ui_settings(self.backup_root).effective_quota_display
         return True
 
     def set_display(self, field: str, value) -> bool:
@@ -882,6 +932,14 @@ class MenuBarController:
             self.alert(APP, f"Couldn't save the setting: {e}")
             return False
         setattr(self.settings, field, value)
+        return True
+
+    def set_launch_at_login(self, enabled: bool) -> bool:
+        try:
+            launch_agent.set_menubar_login(enabled)
+        except (ClaudeSwitchError, OSError) as e:
+            self.alert(APP, f"Couldn't change Launch at login: {e}")
+            return False
         return True
 
     def toggle_claude_integration(self, key: str) -> bool:
@@ -1017,9 +1075,12 @@ def build_payload(controller: MenuBarController) -> dict:
             "style": settings.style,
             "titleProvider": settings.title_provider,
             "titlePct": settings.title_pct,
+            "quotaDisplay": controller.quota_display.direction.value,
+            "quotaLabels": controller.quota_display.labels.value,
             "showAccountName": settings.show_account_name,
             "titleScoped": settings.title_scoped,
             "refreshInterval": settings.refresh_interval,
+            "launchAtLogin": launch_agent.menubar_login_status(),
             "threshold": controller.threshold(),
             "strategy": controller.strategy(),
             "claudeIntegrations": {

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import contextvars
 import json
 import logging
 import math
@@ -11,9 +12,10 @@ import os
 import sys
 import threading
 
-from ccswap import __version__, paths, printer
+import ccswap
+from ccswap import paths, printer
 from ccswap.codex import CodexAccountSwitcher
-from ccswap.exceptions import ClaudeSwitchError, ConfigError
+from ccswap.exceptions import ClaudeSwitchError, ConfigError, LockError
 from ccswap.json_output import error_envelope
 from ccswap.printer import (
     accent,
@@ -24,6 +26,7 @@ from ccswap.printer import (
     muted,
     warning,
 )
+from ccswap.quota_display import QuotaDirection, quota_display_override
 from ccswap.settings import load_ui_settings, load_update_settings
 from ccswap.switcher import ClaudeAccountSwitcher
 
@@ -63,6 +66,7 @@ _SUBCOMMAND_FLAGS = {
     "rm": "--remove-account",
     "disable": "--disable-account",
     "enable": "--enable-account",
+    "relogin": "--relogin-account",
     "export": "--export",
     "import": "--import",
     "import-usage": "--import-usage",
@@ -261,11 +265,12 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
                 return  # only reachable in tests
             if picked is not None:
                 num, pick_email, count, used = picked
+                mode = load_ui_settings(switcher.backup_dir).effective_quota_display
+                quota = mode.label(used) if used is not None else "usage unknown"
                 print(
                     dimmed(
                         f"ccswap run: picked account {num} ({pick_email}), "
-                        f"{count} live session{'' if count == 1 else 's'}, "
-                        + (f"{used:.0f}% used" if used is not None else "usage unknown")
+                        f"{count} live session{'' if count == 1 else 's'}, {quota}"
                     )
                 )
                 _refuse_session_in_file_backend(switcher)
@@ -554,7 +559,8 @@ def _history_command(argv: list[str]) -> None:
         print(json.dumps({"schemaVersion": 1, "days": args.days, "rows": rows,
                           "projections": projections}, indent=2))
     else:
-        print(usage_history.render(projections, args.days, now))
+        mode = load_ui_settings(paths.get_backup_root()).effective_quota_display
+        print(usage_history.render(projections, args.days, now, mode))
 
 
 def _swap_command(argv: list[str]) -> None:
@@ -777,6 +783,14 @@ def _standby_command(argv: list[str]) -> None:
     except KeyboardInterrupt:
         print(f"\n{dimmed('Operation cancelled')}")
         sys.exit(130)
+
+
+class _LazyVersionAction(argparse._VersionAction):
+    """argparse's version action, but the version is read only when --version is passed."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        self.version = f"%(prog)s {ccswap.__version__}"
+        super().__call__(parser, namespace, values, option_string)
 
 
 class _CodexRunParser(argparse.ArgumentParser):
@@ -1083,7 +1097,7 @@ def _codex_command(argv: list[str]) -> None:
                     print(json.dumps(event.to_json()), flush=True)
                     return
                 stamp = _time.strftime("%H:%M:%S")
-                line = event.human()
+                line = event.human(load_ui_settings(switcher.backup_dir).effective_quota_display)
                 if event.kind == "switch":
                     line = accent(line)
                 elif event.kind == "error":
@@ -1096,6 +1110,7 @@ def _codex_command(argv: list[str]) -> None:
             engine = CodexAutoSwitchEngine(
                 switcher, settings, emit, dry_run=args.dry_run
             )
+            _claim_or_exit(engine, args.json)
             if args.once:
                 sys.exit(engine.tick().value)
             if not args.json:
@@ -1235,6 +1250,40 @@ def _emit_line(line: str) -> None:
 
 # How long shutdown waits quietly before saying it is waiting on Antigravity.
 _AGY_STOP_GRACE_S = 0.5
+
+
+def _claim_or_exit(engine, json_output: bool) -> None:
+    """Take the engine's lock before announcing a start, or stop here.
+
+    Exits 0, not 1: launchd relaunches a `ccswap auto` service that exits
+    non-zero every 10 seconds, and another engine running is not a fault."""
+    try:
+        engine.claim()
+    except LockError as e:
+        if json_output:
+            print(json.dumps(error_envelope(e)))
+        else:
+            error(f"Error: {e}")
+        sys.exit(0)
+
+
+def _claimed(agy_engine) -> bool:
+    """Whether the Antigravity engine got its lock; a busy one is reported
+    and skipped, so Claude switching keeps running."""
+    from ccswap.autoswitch import ErrorEvent
+
+    try:
+        agy_engine.claim()
+    except LockError as e:
+        agy_engine.on_event(ErrorEvent(message=str(e), transient=False))
+        return False
+    return True
+
+
+def _run_agy_loop(agy_engine) -> None:
+    """The Antigravity loop in its thread (see :func:`_claimed`)."""
+    if _claimed(agy_engine):
+        agy_engine.run_loop()
 
 
 def _stop_agy_thread(agy_engine, agy_thread, json_output: bool = False) -> None:
@@ -1457,7 +1506,7 @@ Defaults live in settings.json in the backup root; flags override them.
 
     def human_emit(event: AutoSwitchEvent, prefix: str = "") -> None:
         stamp = _time.strftime("%H:%M:%S")
-        line = prefix + event.human()
+        line = prefix + event.human(load_ui_settings(switcher.backup_dir).effective_quota_display)
         if event.kind == "switch":
             line = accent(line)
         elif event.kind in ("error", "account-quarantined", "waste-warning"):
@@ -1498,9 +1547,10 @@ Defaults live in settings.json in the backup root; flags override them.
                 dry_run=args.dry_run,
             )
 
+        _claim_or_exit(engine, args.json)
         if args.once:
             outcome = engine.tick()
-            if agy_engine is not None:
+            if agy_engine is not None and _claimed(agy_engine):
                 agy_engine.tick()  # the exit code stays Claude's outcome
             sys.exit(outcome.value)
 
@@ -1525,8 +1575,10 @@ Defaults live in settings.json in the backup root; flags override them.
         if agy_engine is not None:
             # Its own thread: an Antigravity usage read can hold the
             # Antigravity lock for up to a minute and must not delay Claude.
+            # Carry this invocation's quota direction into its output.
             agy_thread = threading.Thread(
-                target=agy_engine.run_loop, name="ccswap-agy-auto", daemon=True
+                target=contextvars.copy_context().run, args=(_run_agy_loop, agy_engine),
+                name="ccswap-agy-auto", daemon=True,
             )
             agy_thread.start()
         try:
@@ -1707,7 +1759,7 @@ Examples:
                 else:
                     switcher._refuse_leaving_file_backend()
             raw_value = args.value
-            if args.key == "autoswitch.homeAccount":
+            if args.key in ("autoswitch.homeAccount", "autoswitch.creditFallback"):
                 # Stored as email|organizationUuid: slot numbers shift when
                 # accounts are removed, and one email can own several slots.
                 _num, _email, _org = switcher.resolve_account(raw_value.strip())
@@ -1964,15 +2016,27 @@ def _print_service_status(result: dict, name: str, install_cmd: str) -> int:
 
 def main() -> None:
     """Main entry point for the CLI."""
+    argv = sys.argv[1:]
+    # A prefix works with every subcommand without consuming options forwarded to a child.
+    if argv and argv[0] in ("--remaining", "--used"):
+        mode = QuotaDirection.REMAINING if argv[0] == "--remaining" else QuotaDirection.USED
+        token = quota_display_override.set(mode)
+        try:
+            return _main(argv[1:])
+        finally:
+            quota_display_override.reset(token)
+    return _main(argv)
+
+
+def _main(argv: list[str]) -> None:
     # Claude Code's statusLine command: local reads only, so it runs before
     # TLS setup, theme probing, and anything else that could print or block.
-    if sys.argv[1:2] == ["statusline"]:
+    if argv[:1] == ["statusline"]:
         from ccswap.statusline import main as statusline_main
 
         sys.exit(statusline_main())
     force_utf8_output()
     _use_native_tls()
-    argv = sys.argv[1:]
     try:
         from ccswap.appearance import cli_should_probe, cli_theme
         # `run` execs a child that takes over the terminal, and `--json`
@@ -2053,7 +2117,7 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(
         prog=_prog_name(),
-        usage="%(prog)s <command> [args] [options]",
+        usage="%(prog)s [--remaining | --used] <command> [args] [options]",
         description="""Multi-Account Switcher for Claude Code, Codex and Antigravity
 
 Commands:
@@ -2065,6 +2129,7 @@ Commands:
   %(prog)s add                        add the current account
   %(prog)s add-token [TOKEN|-]        register a setup-token or API key
   %(prog)s remove <num|email>         remove an account
+  %(prog)s relogin <num|email>        renew a saved account's login without switching
   %(prog)s disable <num|email>        hold an account out of auto-rotation
   %(prog)s enable <num|email>         return a disabled account to rotation
   %(prog)s standby <num|email>        use an account only when no regular one qualifies
@@ -2101,7 +2166,11 @@ Commands:
 
 Aliases: ls=list  rm=remove  update=upgrade""",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""Flags combine with subcommands:
+        epilog="""Display quota for one invocation:
+  %(prog)s --remaining watch                # show quota left
+  %(prog)s --used list                      # show quota used
+
+Flags combine with subcommands:
   %(prog)s switch --strategy best           # pick the account with most quota left
   %(prog)s switch --strategy next-available # rotate, skipping rate-limited accounts
   %(prog)s switch --strategy consume-first  # use the soonest-resetting weekly quota first
@@ -2124,8 +2193,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     # Version and debug flags (outside mutually exclusive group)
     parser.add_argument(
         "--version",
-        action="version",
-        version=f"%(prog)s {__version__}",
+        action=_LazyVersionAction,
     )
     parser.add_argument(
         "--debug",
@@ -2299,6 +2367,11 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         help=argparse.SUPPRESS,
     )
     group.add_argument(
+        "--relogin-account",
+        metavar="NUM|EMAIL",
+        help=argparse.SUPPRESS,
+    )
+    group.add_argument(
         "--list",
         action="store_true",
         help=argparse.SUPPRESS,
@@ -2386,6 +2459,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         or args.remove_account is not None
         or args.disable_account is not None
         or args.enable_account is not None
+        or args.relogin_account is not None
         or args.switch_to is not None
         or args.export is not None
         or args.import_ is not None
@@ -2405,6 +2479,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         ("remove", "NUM|EMAIL", args.remove_account),
         ("disable", "NUM|EMAIL", args.disable_account),
         ("enable", "NUM|EMAIL", args.enable_account),
+        ("relogin", "NUM|EMAIL", args.relogin_account),
         ("switch", "NUM|EMAIL", args.switch_to),
         ("export", "PATH", args.export),
         ("import", "PATH", args.import_),
@@ -2520,6 +2595,8 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
             switcher.set_account_disabled(args.disable_account, True)
         elif args.enable_account is not None:
             switcher.set_account_disabled(args.enable_account, False)
+        elif args.relogin_account is not None:
+            switcher.relogin_account(args.relogin_account)
         elif args.list:
             payload = _list_dispatch(switcher, args)
         elif args.switch:
@@ -2639,7 +2716,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     ):
         from ccswap.update_check import ask_to_upgrade, check_for_update
 
-        msg = None if ask_to_upgrade(__version__) else check_for_update(__version__)
+        msg = None if ask_to_upgrade(ccswap.__version__) else check_for_update(ccswap.__version__)
         if msg:
             print(f"\n{muted(msg)}", file=sys.stderr)
 
