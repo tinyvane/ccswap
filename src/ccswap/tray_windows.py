@@ -121,6 +121,7 @@ def windows_menu_rows(controller) -> list[TrayMenuRow]:
         for row in rows:
             if (row.action == "set_display" and row.args == ("style", "popover")
                     or row.action == "start_upgrade"
+                    or row.action == "set_launch_at_login"  # macOS Login Items only
                     or row.action is None and row.label == "Updating ccswap…"):
                 continue
             result.append(TrayMenuRow(

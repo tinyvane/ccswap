@@ -269,6 +269,7 @@ def test_linux_menu_rows_keep_upgrade_and_filter_popover():
     assert any(lbl == "Manage Antigravity" for lbl in labels)
     # Popover is macOS WKWebView-only; must be filtered out on Linux.
     assert not any(r.action == "set_display" and r.args == ("style", "popover") for r in flat)
+    assert not any(r.action == "set_launch_at_login" for r in flat)
     # In-menu upgrade IS supported on Linux.
     assert any(r.action == "start_upgrade" for r in flat)
 

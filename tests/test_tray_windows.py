@@ -246,6 +246,7 @@ def test_windows_menu_rows_include_antigravity_and_filter_macos_only():
     # macOS-only popover and upgrade actions must be filtered out on Windows
     assert not any(r.action == "set_display" and r.args == ("style", "popover") for r in flat)
     assert not any(r.action == "start_upgrade" for r in flat)
+    assert not any(r.action == "set_launch_at_login" for r in flat)
     # Refresh now is default left-click action
     refresh_rows = [r for r in flat if r.action == "refresh"]
     assert len(refresh_rows) == 1 and refresh_rows[0].default is True

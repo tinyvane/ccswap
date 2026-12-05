@@ -462,13 +462,15 @@ def render_icon_pixmaps(
 def linux_menu_rows(controller) -> list[menubar_classic.MenuRow]:
     """Build the Linux status-bar menu from ``menubar_classic.menu_spec``.
 
-    Filters out only the macOS WKWebView popover switch; in-menu upgrades work
-    on Linux too via ``SIGUSR1`` / ``os.execv``.
+    Filters out the macOS WKWebView popover switch and the macOS Login Items
+    toggle (``ccswap menubar --install-service`` covers startup here); in-menu
+    upgrades work on Linux too via ``SIGUSR1`` / ``os.execv``.
     """
     def convert(rows):
         result = []
         for row in rows:
-            if row.action == "set_display" and row.args == ("style", "popover"):
+            if (row.action == "set_display" and row.args == ("style", "popover")
+                    or row.action == "set_launch_at_login"):
                 continue
             result.append(menubar_classic.MenuRow(
                 row.label,
