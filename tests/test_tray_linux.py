@@ -17,6 +17,7 @@ from ccswap.menubar import MenuBarSettings
 from ccswap.menubar_classic import MenuRow
 from ccswap.menubar_controller import MenuBarController, ProviderState
 from ccswap.providers import PROVIDERS
+from ccswap.quota_display import QuotaDisplay
 
 
 def _make_controller(
@@ -38,6 +39,7 @@ def _make_controller(
     class _FakeController:
         def __init__(self) -> None:
             self.providers = PROVIDERS
+            self.quota_display = QuotaDisplay()
             self.states = states
             self.settings = settings
             self._threshold_val = threshold
@@ -524,6 +526,7 @@ def _run_linux_tray_harness(monkeypatch, tmp_path, *, quiesce_result=True, stop_
     class _FakeController:
         def __init__(self, switcher, backup_dir, log_path, *, notify, alert, on_interval_changed=None):
             self.providers = PROVIDERS
+            self.quota_display = QuotaDisplay()
             self.states = {pid: ProviderState(pid) for pid in PROVIDERS}
             self.settings = MenuBarSettings()
             self._lock = threading.Lock()

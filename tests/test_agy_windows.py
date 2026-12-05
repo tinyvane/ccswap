@@ -277,10 +277,18 @@ def test_win32_agy_fallback_conflict_and_marker_fail_closed(win_agy_provider):
     win_agy_provider.add_account()
 
     fallback = Path.home() / agy._RELATIVE_AUTH
-    win_agy_provider._write(fallback, doc)
-    with pytest.raises(agy.AgyError, match="ambiguous|conflict"):
+    other = _auth("one@example.com", refresh="other-ref")
+    win_agy_provider._write(fallback, other)
+    with pytest.raises(agy.AgyError, match="Windows Credential Manager and fallback file conflict"):
         win_agy_provider._native()
+    assert fallback.exists()
     fallback.unlink()
+
+    # A leftover file holding the same login is moved aside, not left to win later.
+    win_agy_provider._write(fallback, doc)
+    assert win_agy_provider._native().backend == "wincred"
+    assert not fallback.exists()
+    assert json.loads((win_agy_provider.backup_dir / "stale-fallback.json").read_text()) == doc
 
     marker = fallback.parent / "cache/antigravity-keyring-unavailable"
     agy._private_dir(marker.parent)
