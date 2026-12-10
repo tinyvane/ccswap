@@ -119,7 +119,20 @@
   // --- window model: every window tagged 5h/wk and account-wide vs per-model ---
   function norm(w, model, kind) {
     const short = w.durationS ? w.durationS <= 21600 : /5h/i.test(`${w.id} ${w.label}`);
-    return { w, model, kind: kind || (short ? "5h" : "wk"), label: w.label || w.id || "" };
+    const group = (w.scope && typeof w.scope.group === "string" && w.scope.group) || null;
+    return { w, model, group, kind: kind || (short ? "5h" : "wk"), label: w.label || w.id || "" };
+  }
+  function groupEntries(ws) {
+    const map = new Map();
+    for (const x of ws) {
+      if (!x.group) continue;
+      if (!map.has(x.group)) map.set(x.group, { name: x.group, five: null, wk: null, extra: [] });
+      const g = map.get(x.group);
+      if (x.kind === "5h" && !g.five) g.five = x;
+      else if (x.kind === "wk" && !g.wk) g.wk = x;
+      else g.extra.push(x);
+    }
+    return [...map.values()];
   }
   function wins(acct) {
     const out = (Array.isArray(acct.windows) ? acct.windows : []).map((w) => norm(w, !!w.scope));
@@ -312,6 +325,23 @@
     if (active && active.note) card.append(h("div", { class: "note", text: active.note }));
     const chip = bind && runsOutChip(bind.w);
     if (chip) card.append(h("div", { class: "actions" }, chip));
+    const groups = groupEntries(ws);
+    if (groups.length) {
+      const box = h("div", { class: "grows" });
+      for (const g of groups) {
+        const cell = (tag, x) => {
+          if (!x) return null;
+          const known = typeof x.w.pct === "number";
+          return h("span", { class: "gval " + (known ? level(x.w.pct) : "unknown") },
+            h("small", { text: tag }),
+            h("b", { text: known ? quotaLabel(x.w.pct) : "?" }));
+        };
+        box.append(h("div", { class: "grow" },
+          h("span", { class: "gname", title: g.name, text: g.name }),
+          h("span", { class: "gvals" }, cell("5h", g.five), cell("wk", g.wk))));
+      }
+      card.append(box);
+    }
     if (active) {
       const others = (prov.accounts || []).filter((x) => !x.active);
       if (!others.length) card.append(h("div", { class: "acct" }, h("span", { class: "em", text: label(active) })));
@@ -321,17 +351,19 @@
   }
 
   // --- provider detail ---
-  function winBlock(x) {
+  function winBlock(x, { grouped = false } = {}) {
     const w = x.w;
-    const name = x.model ? x.label : kindName(x);
+    const name = grouped ? (x.kind === "5h" ? "5-hour" : "Weekly") : (x.model ? x.label : kindName(x));
+    const sub = grouped ? null : (x.model ? h("small", { text: "per-model" }) : (x.kind === "wk" ? h("small", { text: "all models" }) : null));
     const known = typeof w.pct === "number";  // null: no reading, not 0% used
-    const wrap = h("div", { class: "win " + (known ? level(w.pct) : "unknown") + (x.model ? " model" : "") },
+    const wrap = h("div", { class: "win " + (known ? level(w.pct) : "unknown") + (x.model && !grouped ? " model" : "") },
       h("div", { class: "l" },
-        h("span", { class: "n" }, name, x.model ? h("small", { text: "per-model" }) : (x.kind === "wk" ? h("small", { text: "all models" }) : null)),
+        h("span", { class: "n" }, name, sub),
         h("span", { style: "color:var(--level);font-weight:600", text: known ? quotaLabel(w.pct) : "?" })),
       bar(w.pct, w.expectedPct),
-      w.resetsAt ? h("div", { class: "muted", text: resetLine(w.resetsAt) }) : null);
-    if (known && typeof w.expectedPct === "number" && !x.model) {
+      w.resetsAt ? h("div", { class: "muted", text: resetLine(w.resetsAt) })
+        : grouped ? h("div", { class: "muted", text: "No active window" }) : null);
+    if (known && typeof w.expectedPct === "number" && (!x.model || grouped)) {
       const d = round(w.pct - w.expectedPct);
       const ro = runsOut(w);
       wrap.append(h("div", { class: "pace" + (w.aheadOfPace ? " ahead" : ""),
@@ -380,22 +412,36 @@
         h("span", { class: "chip active", text: "Active" }), h("span", { class: "muted", text: age })));
       if (active.note) wrap.append(h("div", { class: "note", text: active.note }));
       if (active.loginNote) wrap.append(h("div", { class: "muted", text: active.loginNote }));
-      const hero = pick(ws, "5h") || pick(ws, "wk");
+      const groups = groupEntries(ws);
+      const hero = groups.length ? (tight(active) || pick(ws, "5h") || pick(ws, "wk")) : (pick(ws, "5h") || pick(ws, "wk"));
       if (hero) {
         const w = hero.w;
         const card = h("section", { class: "card hero big " + level(w.pct) });
         card.append(h("div", { class: "head" },
-          h("div", { class: "meta" }, h("div", { class: "name", text: hero.model ? hero.label : hero.kind === "5h" ? "Session" : "Weekly" }),
+          h("div", { class: "meta" }, h("div", { class: "name", text: hero.group ? hero.group : (hero.model ? hero.label : hero.kind === "5h" ? "Session" : "Weekly") }),
             h("div", { class: "sub", text: hero.kind === "5h" ? "5-hour window" : "weekly window" })),
           h("div", { class: "pct" }, `${round(displayPct(w.pct))}`, h("small", { text: "%" + quotaSuffix() }))));
         card.append(h("div", { style: "margin:10px 0 6px" }, bar(w.pct, w.expectedPct)));
-        if (w.resetsAt) card.append(h("div", { class: "muted", text: `Resets in ${countdown(w.resetsAt)} (${clock(w.resetsAt)})` }));
+        card.append(w.resetsAt
+          ? h("div", { class: "muted", text: resetLine(w.resetsAt) })
+          : groups.length ? h("div", { class: "muted", text: "No active window" }) : null);
         const chip = runsOutChip(w);
         if (chip) card.append(h("div", { class: "actions" }, chip));
         wrap.append(card);
       }
-      const rest = ws.filter((x) => x !== hero).sort((a, b) => (a.model - b.model) || (a.kind === b.kind ? 0 : a.kind === "wk" ? -1 : 1));
-      if (rest.length) wrap.append(h("section", { class: "card" }, ...rest.map(winBlock)));
+      if (groups.length) {
+        for (const g of groups) {
+          const items = [g.five, g.wk, ...g.extra].filter(Boolean);
+          if (items.length) {
+            wrap.append(h("section", { class: "card" },
+              h("div", { class: "sect", text: g.name }),
+              ...items.map((x) => winBlock(x, { grouped: true }))));
+          }
+        }
+      } else {
+        const rest = ws.filter((x) => x !== hero).sort((a, b) => (a.model - b.model) || (a.kind === b.kind ? 0 : a.kind === "wk" ? -1 : 1));
+        if (rest.length) wrap.append(h("section", { class: "card" }, ...rest.map((x) => winBlock(x))));
+      }
     }
     const strategies = caps.strategies || [];
     if (strategies.length && (prov.accounts || []).length > 1) wrap.append(switchCard(prov, strategies));
