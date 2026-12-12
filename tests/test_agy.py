@@ -482,6 +482,44 @@ def test_malformed_quota_fraction_is_rejected(bad):
         agy.parse_usage(document)
 
 
+def test_parse_usage_accepts_unused_buckets_without_reset_time(provider, monkeypatch, capsys):
+    document = quota()
+    # Newer agy CLI omits reset_time on unused 100%-remaining buckets.
+    del document["command"]["data"]["groups"][1]["buckets"][0]["reset_time"]
+    document["command"]["data"]["groups"][1]["buckets"][1]["reset_time"] = ""
+    document["command"]["data"]["groups"][1]["buckets"][0]["remaining_fraction"] = 1
+    document["command"]["data"]["groups"][1]["buckets"][1]["remaining_fraction"] = 1
+    parsed = agy.parse_usage(document)
+    by_name = {w["name"]: w for w in parsed["scoped"]}
+    assert "resets_at" not in by_name["Claude and GPT models · weekly"]
+    assert "resets_at" not in by_name["Claude and GPT models · 5h"]
+    assert by_name["Claude and GPT models · weekly"]["pct"] == 0
+    assert by_name["Gemini Models · weekly"]["resets_at"] == "2030-01-01T00:00:00Z"
+
+    # Cache validation and CLI status printing handle omitted resets_at cleanly.
+    native(auth())
+    provider.add_account()
+    monkeypatch.setattr(
+        agy.spawn, "run",
+        lambda *a, **k: SimpleNamespace(returncode=0, stdout=json.dumps(document), stderr=""),
+    )
+    capsys.readouterr()
+    payload = provider.usage_status()
+    assert payload["accounts"][0]["error"] is None
+    assert len(payload["accounts"][0]["usage"]["scoped"]) == 5
+    out = capsys.readouterr().out
+    assert "Claude and GPT models · weekly: 0%" in out
+    assert "resets None" not in out
+
+
+@pytest.mark.parametrize("bad_reset", [123, "not-a-timestamp", "2030-01-01T00:00:00"])
+def test_malformed_reset_time_is_still_rejected(bad_reset):
+    document = quota()
+    document["command"]["data"]["groups"][0]["buckets"][0]["reset_time"] = bad_reset
+    with pytest.raises(agy.AgyError, match="quota"):
+        agy.parse_usage(document)
+
+
 def test_cli_json_includes_usage_and_safe_error_envelope(provider, monkeypatch, capsys, provider_factory):
     two_accounts(provider)
     capsys.readouterr()

@@ -433,7 +433,11 @@ def _make_shell_class():
             button = self.item.button()
             title = self.controller.title(icon=False)
             button.setTitle_(f" {title}" if title else "")
-            button.setToolTip_(f"ccswap: {self.controller.title_label()}")  # the title itself carries no provider tag
+            button.setToolTip_(
+                self.controller.status_tooltip()
+                if hasattr(self.controller, "status_tooltip")
+                else f"ccswap: {self.controller.title_label()}"
+            )
             payload = payload or self.controller.payload()
             fill = title_ring_pct(payload)
             try:

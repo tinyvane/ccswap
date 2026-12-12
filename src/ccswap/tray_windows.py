@@ -14,12 +14,15 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
-from ccswap import agy_autoswitch, menubar, menubar_classic, oauth, windows_service
+from ccswap import agy_autoswitch, menubar, menubar_classic, menubar_popover, oauth, windows_service
 from ccswap.exceptions import ClaudeSwitchError
 from ccswap.menubar_controller import MenuBarController
+from ccswap.quota_display import QuotaDirection
+from ccswap.windows_popover import WindowsPopover
 
 logger = logging.getLogger("ccswap.tray")
 EXIT_ALREADY_RUNNING = windows_service.EXIT_ALREADY_RUNNING
@@ -46,6 +49,7 @@ def tray_tooltip(controller, *, now=None) -> str:
     lines = [menubar.format_title(
         active.get("active_email"), active.get("active_usage"), controller.settings,
         now=now, alias=active.get("active_alias"), attention=controller.health()[1],
+        mode=controller.quota_display,
     )]
     for pid, state in controller.states.items():
         adapted = state.adapted or {}
@@ -68,8 +72,10 @@ def tray_tooltip(controller, *, now=None) -> str:
             else:
                 five = menubar._scoped_max(usage, "5h", now)
                 seven = menubar._scoped_max(usage, "weekly", now)
-        five_text = "?" if five is None else f"{five:.0f}%"
-        seven_text = "?" if seven is None else f"{seven:.0f}%"
+        five_text = controller.quota_display.label(five)
+        seven_text = controller.quota_display.label(seven)
+        if not controller.settings.show_account_name:
+            short_name = ""
         lines.append(f"{label}: {short_name} 5h {five_text} · 7d {seven_text}")
     # szTip has 128 UTF-16 code units including its terminator. Decoding with
     # ignore drops only the trailing half of a surrogate pair at the boundary.
@@ -107,7 +113,10 @@ def controller_icon_spec(controller, *, now=None):
             values = [menubar._scoped_max(usage, duration, now) for duration in ("5h", "weekly")]
         live = [p for p in values if p is not None]
         pct = max(live) if live else None
-    return icon_spec(pct, controller.threshold() or 90)
+    text, color = icon_spec(pct, controller.threshold() or 90)
+    if pct is not None and controller.quota_display.direction == QuotaDirection.REMAINING:
+        text = f"{controller.quota_display.percent(pct):.0f}"
+    return text, color
 
 
 @dataclass(frozen=True)
@@ -115,7 +124,9 @@ class TrayMenuRow(menubar_classic.MenuRow):
     default: bool = False
 
 
-def windows_menu_rows(controller) -> list[TrayMenuRow]:
+def windows_menu_rows(controller, *, panel=False) -> list[TrayMenuRow]:
+    open_on_click = panel and controller.settings.style == "popover"
+
     def convert(rows):
         result = []
         for row in rows:
@@ -127,11 +138,15 @@ def windows_menu_rows(controller) -> list[TrayMenuRow]:
             result.append(TrayMenuRow(
                 row.label, action=row.action, args=row.args, state=row.state,
                 tooltip=row.tooltip, children=tuple(convert(row.children)),
-                separator=row.separator, confirm=row.confirm, default=row.action == "refresh",
+                separator=row.separator, confirm=row.confirm,
+                default=row.action == "refresh" and not open_on_click,
             ))
         return result
 
-    return convert(menubar_classic.menu_spec(controller))
+    rows = convert(menubar_classic.menu_spec(controller))
+    if panel:
+        rows.insert(0, TrayMenuRow("Open dashboard", action="open_panel", default=open_on_click))
+    return rows
 
 
 def _activate_row(controller, ui, row, on_quit) -> bool:
@@ -162,10 +177,11 @@ def _render_icon(spec):
     image = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image)
     draw.rounded_rectangle((0, 0, 63, 63), radius=13, fill=color)
+    size = 31 if len(text) > 2 else 40
     try:
-        font = ImageFont.truetype("segoeuib.ttf", size=40)
+        font = ImageFont.truetype("segoeuib.ttf", size=size)
     except OSError:
-        font = ImageFont.load_default(size=40)
+        font = ImageFont.load_default(size=size)
     box = draw.textbbox((0, 0), text, font=font)
     draw.text(((64 - box[2] + box[0]) / 2 - box[0],
                (64 - box[3] + box[1]) / 2 - box[1]), text, font=font, fill="white")
@@ -282,7 +298,7 @@ class _DynamicMenu:
             self._items = items
 
 
-def run(switcher):
+def run(switcher, *, classic=False):
     try:
         import pystray
         import PIL  # noqa: F401 - report a missing extra before taking the mutex
@@ -309,8 +325,9 @@ def run(switcher):
     closing = threading.Event()
     interval_changed = threading.Event()
     menu_dirty = threading.Event()
+    panel_failed = threading.Event()
     executor = None
-    icon = controller = ticker = quit_event = None
+    icon = controller = ticker = quit_event = panel = None
     failed = []
     drain_incomplete = False
     drained = False
@@ -394,7 +411,8 @@ def run(switcher):
             wake.set()
 
         _STATE_LOCK_ACTIONS = frozenset(
-            {"set_display", "set_auto", "restart_engine", "set_threshold"}
+            {"set_display", "set_auto", "restart_engine", "set_threshold",
+             "set_quota_display", "toggle_quota_label", "toggle_claude_integration"}
         )
 
         def action_worker(row):
@@ -414,16 +432,62 @@ def run(switcher):
             finally:
                 wake.set()
 
+        def panel_worker(body):
+            # Slow account operations use the same FIFO as the native menu.
+            # Never hold the ticker lock over an I/O call or a remove prompt.
+            slow = body["action"] in menubar_popover.BACKGROUND_ACTIONS or body["action"] in (
+                "toggleDisabled", "openLog",
+            )
+            with nullcontext() if slow else state_lock:
+                result = menubar_popover.dispatch(
+                    controller, body, confirm=lambda title, msg: ui.confirm(title, msg, "Remove"),
+                )
+            if result is not None:
+                panel.send("reply", result)
+                menu_dirty.set()
+                wake.set()
+
+        def submit_page(body):
+            action = body["action"]
+            if action == "quit":
+                request_quit()
+                return
+            with submit_lock:
+                if closing.is_set() or stopped.is_set():
+                    return
+                if action == "ready":
+                    # Paced refresh on open. An explicit refresh requests a full pass.
+                    on_main(controller.refresh)
+                elif action == "refresh":
+                    on_main(panel_worker, body)
+                else:
+                    executor.submit(panel_worker, body)
+
+        def panel_unavailable():
+            panel_failed.set()
+            menu_dirty.set()
+            wake.set()
+            ui.notify("ccswap", "Using classic menu", "The dashboard requires Microsoft Edge WebView2.")
+
+        if not classic and sys.platform == "win32":
+            panel = WindowsPopover(submit_page, panel_unavailable)
+
+        def rows():
+            return windows_menu_rows(controller, panel=panel is not None and not panel_failed.is_set())
+
         def submit(row):
             if row.action == "quit":
                 request_quit()
                 return
             with submit_lock:
                 if row.action is not None and not closing.is_set() and not stopped.is_set():
-                    executor.submit(action_worker, row)
+                    if row.action == "open_panel":
+                        panel.toggle()
+                    else:
+                        executor.submit(action_worker, row)
 
         dynamic_menu = _DynamicMenu(pystray, submit)
-        dynamic_menu.publish(windows_menu_rows(controller))
+        dynamic_menu.publish(rows())
         icon.menu = dynamic_menu.menu
         last_spec = None
 
@@ -438,8 +502,11 @@ def run(switcher):
                 if icon.title != title:
                     icon.title = title
                 if dirty:
-                    dynamic_menu.publish(windows_menu_rows(controller))
+                    dynamic_menu.publish(rows())
                     icon.update_menu()
+            if dirty and panel is not None and panel.visible:
+                # The macOS self-updater would replace the Windows tray install.
+                panel.send("render", {**controller.payload(), "update": None})
 
         def tick_loop():
             try:
@@ -481,6 +548,8 @@ def run(switcher):
         def setup(_icon):
             nonlocal ticker
             try:
+                if panel is not None and controller.settings.style == "popover" and getattr(icon, "_hwnd", None):
+                    panel.start()
                 icon.visible = True
                 ticker = threading.Thread(target=tick_loop, daemon=True, name="tray-ticker")
                 ticker.start()
@@ -512,6 +581,8 @@ def run(switcher):
                         controller.stop()
         finally:
             try:
+                if panel is not None:
+                    panel.close()
                 if quit_event is not None:
                     quit_event.close()
             finally:

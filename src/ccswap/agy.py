@@ -166,7 +166,8 @@ def parse_usage(document: dict) -> dict:
                 if isinstance(bucket, dict) and bucket.get("disabled") is True:
                     continue
                 fraction = bucket["remaining_fraction"]
-                window, reset = bucket["window"], bucket["reset_time"]
+                window = bucket["window"]
+                reset = bucket.get("reset_time")
                 bucket_id, bucket_name = bucket["id"], bucket["name"]
                 if (
                     isinstance(fraction, bool)
@@ -176,21 +177,30 @@ def parse_usage(document: dict) -> dict:
                     or window not in ("weekly", "5h")
                     or not isinstance(bucket_id, str)
                     or not isinstance(bucket_name, str)
-                    or not isinstance(reset, str)
+                    or (reset is not None and not isinstance(reset, str))
                 ):
                     raise ValueError
-                parsed_reset = datetime.fromisoformat(reset.replace("Z", "+00:00"))
-                if parsed_reset.tzinfo is None:
-                    raise ValueError
-                windows.append({
+                if reset == "":
+                    reset = None
+                if reset is None:
+                    # Newer agy CLI omits reset_time only for unused (100% remaining) buckets.
+                    if fraction != 1:
+                        raise ValueError
+                else:
+                    parsed_reset = datetime.fromisoformat(reset.replace("Z", "+00:00"))
+                    if parsed_reset.tzinfo is None:
+                        raise ValueError
+                entry = {
                     "name": f"{name} · {window}",
                     "group": name,
                     "bucket_id": bucket_id,
                     "bucket_name": bucket_name,
                     "window": window,
                     "pct": (1 - fraction) * 100,
-                    "resets_at": reset,
-                })
+                }
+                if reset is not None:
+                    entry["resets_at"] = reset
+                windows.append(entry)
         if not windows:
             raise ValueError
         return {"scoped": windows}
@@ -915,10 +925,14 @@ class AgyAccountSwitcher:
                     raise ValueError
                 if window["window"] not in ("weekly", "5h"):
                     raise ValueError
-                if any(not isinstance(window[key], str) for key in ("name", "group", "bucket_id", "bucket_name", "resets_at")):
+                if any(not isinstance(window[key], str) for key in ("name", "group", "bucket_id", "bucket_name")):
                     raise ValueError
-                if datetime.fromisoformat(window["resets_at"].replace("Z", "+00:00")).tzinfo is None:
-                    raise ValueError
+                resets_at = window.get("resets_at")
+                if resets_at is not None:
+                    if not isinstance(resets_at, str):
+                        raise ValueError
+                    if datetime.fromisoformat(resets_at.replace("Z", "+00:00")).tzinfo is None:
+                        raise ValueError
         except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
             raise AgyError("Invalid Antigravity usage cache") from None
 
@@ -973,7 +987,8 @@ class AgyAccountSwitcher:
             for account in snapshot.accounts:
                 print(f"{account.number}  {account.email}")
                 for window in (account.usage.last_good or {}).get("scoped", []):
-                    print(f"  {window['name']}: {mode.label(window['pct'])}; resets {window['resets_at']}")
+                    reset = f"; resets {window['resets_at']}" if window.get("resets_at") else ""
+                    print(f"  {window['name']}: {mode.label(window['pct'])}{reset}")
                 if account.usage.last_error:
                     print(f"  {account.usage.last_error}")
         return payload

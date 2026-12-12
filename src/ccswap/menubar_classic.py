@@ -320,6 +320,8 @@ def _paint_glyph(app, controller, has_text: bool) -> bool:
             cache[key] = brand.status_image(*key)
         button.setImage_(cache[key])
         button.setImagePosition_(2 if has_text else 1)  # NSImageLeft / NSImageOnly
+        if hasattr(button, "setToolTip_") and hasattr(controller, "status_tooltip"):
+            button.setToolTip_(controller.status_tooltip())
         return True
     except Exception:  # noqa: BLE001 - any AppKit/rumps failure keeps the text icon
         return False
