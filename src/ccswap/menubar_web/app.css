@@ -15,6 +15,14 @@
 html, body { margin: 0; height: 100%; }
 body { font: 13px -apple-system, BlinkMacSystemFont, sans-serif; color: var(--text); background: var(--bg);
   display: flex; flex-direction: column; overflow: hidden; -webkit-user-select: none; }
+body.windows { font-family: "Segoe UI Variable", "Segoe UI", sans-serif; border: 1px solid var(--card-line); }
+.windows main { scrollbar-width: thin; scrollbar-color: var(--track) transparent; overflow-x: hidden; }
+.windows .pcard { padding-block: 10px; margin-bottom: 8px; }
+.windows .pcard:last-child { margin-bottom: 0; }
+.windows .pcard .acct { padding-top: 3px; margin-top: 6px; }
+.windows .grows { padding-top: 5px; margin-top: 6px; }
+.windows .seg.full button { padding-inline: 5px; }
+.windows .err, .windows .note, .windows .logline { overflow-wrap: anywhere; }
 button { font: inherit; color: inherit; background: var(--glass); border: 1px solid var(--card-line);
   border-radius: 8px; padding: 4px 11px; cursor: pointer; }
 button:hover { filter: brightness(1.15); }
@@ -74,6 +82,13 @@ footer span { flex: 1; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent, var(--neutral)); flex: none; }
 .acct { display: flex; align-items: center; gap: 8px; padding: 6px 0 0; margin-top: 8px; }
 .acct .em { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.grows { margin-top: 8px; padding-top: 7px; border-top: 1px solid var(--card-line); display: flex; flex-direction: column; gap: 4px; }
+.grow { display: flex; align-items: center; gap: 8px; font-size: 11px; }
+.gname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+.gvals { display: flex; align-items: center; gap: 8px; flex: none; }
+.gval { display: inline-flex; align-items: baseline; gap: 3px; }
+.gval small { font-size: 10px; color: var(--muted); }
+.gval b { font-weight: 600; color: var(--level); }
 .mini2 { display: grid; grid-template-columns: auto 52px; gap: 2px 5px; font-size: 9px; color: var(--muted); align-items: center; }
 .bar { height: 3px; border-radius: 2px; background: var(--track); overflow: hidden; }
 .bar i { display: block; height: 100%; border-radius: 2px; background: var(--level); }
