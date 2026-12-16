@@ -897,7 +897,36 @@ class LinuxUI:
 
 # ---- D-Bus ServiceInterface definitions (lazy-imported dbus-fast) -----------
 
-def _build_dbus_interfaces(menu_model: DBusMenuModel, on_click, on_refresh, on_activate=None):
+def _right_button_down() -> bool:
+    """Ubuntu's AppIndicator opens on right press, but waits until after a
+    normal left click to open. DBusMenu itself includes no button number.
+    Query once on menu open on X11. Wayland doesn't expose this information.
+    """
+    if os.environ.get("XDG_SESSION_TYPE") != "x11" or not os.environ.get("DISPLAY"):
+        return False
+    try:
+        import ctypes as c
+
+        x11 = c.CDLL("libX11.so.6")
+        x11.XOpenDisplay.restype = c.c_void_p
+        x11.XDefaultRootWindow.restype = c.c_ulong
+        display = c.c_void_p(x11.XOpenDisplay(None))
+        if not display:
+            return False
+        try:
+            root = c.c_ulong(x11.XDefaultRootWindow(display))
+            outputs = [c.c_ulong(), c.c_ulong(), c.c_int(), c.c_int(), c.c_int(), c.c_int()]
+            mask = c.c_uint()
+            x11.XQueryPointer(display, root, *(c.byref(v) for v in outputs), c.byref(mask))
+            return bool(mask.value & (1 << 10))  # Button3Mask
+        finally:
+            x11.XCloseDisplay(display)
+    except (ImportError, OSError, AttributeError):
+        return False
+
+
+def _build_dbus_interfaces(menu_model: DBusMenuModel, on_click, on_refresh, on_activate=None,
+                           on_menu_open=None):
     """Create ``(StatusNotifierItemInterface, DBusMenuInterface)`` instances."""
     from dbus_fast import PropertyAccess, Variant
     from dbus_fast.service import ServiceInterface, dbus_property, method, signal as dbus_signal
@@ -906,6 +935,7 @@ def _build_dbus_interfaces(menu_model: DBusMenuModel, on_click, on_refresh, on_a
         def __init__(self) -> None:
             super().__init__(SNI_INTERFACE)
             self._title = "ccswap"
+            self._status = "Active"
             self._label = ""
             self._tooltip_title = "ccswap"
             self._tooltip_body = ""
@@ -925,7 +955,15 @@ def _build_dbus_interfaces(menu_model: DBusMenuModel, on_click, on_refresh, on_a
 
         @dbus_property(access=PropertyAccess.READ)
         def Status(self) -> "s":
-            return "Active"
+            return self._status
+
+        def dismiss_shell_menu(self):
+            # GNOME holds a modal grab on the menu. Unmapping its source
+            # closes the popup and releases the grab. Restore the indicator
+            # immediately, before the next frame, without sending keystrokes.
+            for status in ("Passive", "Active"):
+                self._status = status
+                self.emit_properties_changed({"Status": status}, [])
 
         @dbus_property(access=PropertyAccess.READ)
         def WindowId(self) -> "i":
@@ -1098,22 +1136,25 @@ def _build_dbus_interfaces(menu_model: DBusMenuModel, on_click, on_refresh, on_a
         def GetProperty(self, id: "i", name: "s") -> "v":
             return menu_model.get_property(id, name, Variant)
 
-        @method()
-        def Event(self, id: "i", eventId: "s", data: "v", timestamp: "u"):
-            row, flushed_rev = menu_model.handle_event(id, eventId)
+        def _event(self, item_id, event_id):
+            if item_id == 0 and event_id == "opened" and on_menu_open and on_menu_open():
+                # The shell can detach its menu client before sending 'closed'.
+                sni.dismiss_shell_menu()
+                return
+            row, flushed_rev = menu_model.handle_event(item_id, event_id)
             if flushed_rev is not None:
                 self.LayoutUpdated(flushed_rev, 0)
             if row is not None:
                 on_click(row)
 
         @method()
+        def Event(self, id: "i", eventId: "s", data: "v", timestamp: "u"):
+            self._event(id, eventId)
+
+        @method()
         def EventGroup(self, events: "a(isvu)") -> "ai":
             for item_id, event_id, _data, _ts in events:
-                row, flushed_rev = menu_model.handle_event(item_id, event_id)
-                if flushed_rev is not None:
-                    self.LayoutUpdated(flushed_rev, 0)
-                if row is not None:
-                    on_click(row)
+                self._event(item_id, event_id)
             return []
 
         @method()
@@ -1142,7 +1183,8 @@ def _build_dbus_interfaces(menu_model: DBusMenuModel, on_click, on_refresh, on_a
         def ItemActivationRequested(self, id: "i", timestamp: "u") -> "iu":
             return [id, timestamp]
 
-    return StatusNotifierItemInterface(), DBusMenuInterface()
+    sni = StatusNotifierItemInterface()
+    return sni, DBusMenuInterface()
 
 
 async def _register_with_watcher(bus) -> bool:
@@ -1230,6 +1272,7 @@ def run(switcher, *, classic=False) -> int:
         loop = asyncio.get_running_loop()
         stop_async = asyncio.Event()
         panel = None
+        panel_failed = False
 
         try:
             bus = await MessageBus(bus_type=BusType.SESSION).connect()
@@ -1403,6 +1446,7 @@ def run(switcher, *, classic=False) -> int:
                 wake.set()
 
             def submit_page(body, reply) -> None:
+                nonlocal panel_failed
                 action = body["action"]
                 if action == "quit":
                     request_quit()
@@ -1411,6 +1455,7 @@ def run(switcher, *, classic=False) -> int:
                     if closing.is_set() or stopped.is_set():
                         return
                     if action == "ready":
+                        panel_failed = False
                         menu_dirty.set()
                         on_main(controller.refresh)
                     elif action == "refresh":
@@ -1419,6 +1464,8 @@ def run(switcher, *, classic=False) -> int:
                         executor.submit(panel_worker, body, reply)
 
             def panel_unavailable() -> None:
+                nonlocal panel_failed
+                panel_failed = True
                 ui.notify("ccswap", "Dashboard unavailable",
                           "The tray menu still works. On Ubuntu check python3-gi, "
                           "gir1.2-gtk-3.0 and gir1.2-webkit2-4.1.")
@@ -1426,6 +1473,14 @@ def run(switcher, *, classic=False) -> int:
             def open_dashboard(x=-1, y=-1) -> None:
                 if panel and not closing.is_set():
                     panel.toggle(x, y)
+
+            def ubuntu_menu_open() -> bool:
+                # Ubuntu AppIndicators sends root 'opened' on a single click
+                # even with ItemIsMenu=false. Only double clicks send Activate.
+                if closing.is_set() or panel_failed or _right_button_down():
+                    return False
+                open_dashboard()
+                return True
 
             def submit(row) -> None:
                 if row.action == "open_dashboard":
@@ -1445,8 +1500,10 @@ def run(switcher, *, classic=False) -> int:
             executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tray-action")
             if not classic:
                 panel = LinuxPopover(submit_page, panel_unavailable)
+            desktops = os.environ.get("XDG_CURRENT_DESKTOP", "").lower().split(":")
             sni_iface, menu_iface = _build_dbus_interfaces(
                 menu_model, submit, on_refresh, open_dashboard if panel else None,
+                on_menu_open=ubuntu_menu_open if panel and "ubuntu" in desktops and "gnome" in desktops else None,
             )
             bus.export(SNI_PATH, sni_iface)
             bus.export(MENU_PATH, menu_iface)

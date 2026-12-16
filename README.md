@@ -107,7 +107,9 @@ ccswap menubar --service-status
 ccswap menubar --uninstall-service
 ```
 
-On Ubuntu GNOME, click **ccswap** in the top bar and choose **Open dashboard**, or double-click the indicator. Middle-click refreshes usage. Other panels can open the dashboard on a single click. Press Esc or click outside to dismiss it. The dashboard shares account switching, quotas, settings and refreshes with the classic menu.
+On Ubuntu GNOME, **single-click ccswap** in the top bar to open the dashboard. GNOME waits briefly to check for a double-click. Middle-click refreshes usage. Press Esc or click outside to dismiss the dashboard. It shares account switching, quotas, settings and refreshes with the classic menu.
+
+On Ubuntu X11, right-click for the classic menu. On Wayland, the shell can send the same event for both buttons, so either may open the dashboard. Use `--classic` for the text menu. On other desktops, choose **Open dashboard** if a single click opens the menu.
 
 The dashboard displays the bundled `menubar_web` files locally in WebKitGTK. On Ubuntu, install missing desktop dependencies with `sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1`. The classic menu works without these packages. Run `ccswap menubar --classic` for a menu-only session.
 

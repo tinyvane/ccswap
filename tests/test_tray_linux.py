@@ -509,6 +509,7 @@ def test_linux_already_running_exit_propagates(monkeypatch):
 
 def _run_linux_tray_harness(monkeypatch, tmp_path, *, quiesce_result=True, stop_result=True):
     """Run tray_linux.run() against an in-memory fake D-Bus MessageBus and controller."""
+    monkeypatch.setenv("XDG_CURRENT_DESKTOP", "KDE")
     events: list[tuple] = []
     notifications: list[tuple] = []
     started = threading.Event()
@@ -685,10 +686,15 @@ def test_dashboard_missing_runtime_keeps_tray_available(monkeypatch):
     assert not panel.ready
 
 
-def test_dashboard_shares_tray_refresh_and_action_queue(monkeypatch, tmp_path):
+@pytest.mark.parametrize("ubuntu", [False, True])
+def test_dashboard_shares_tray_refresh_and_action_queue(monkeypatch, tmp_path, ubuntu):
     from dbus_fast import Variant
 
     switcher, exported, started, events, _ = _run_linux_tray_harness(monkeypatch, tmp_path)
+    if ubuntu:
+        monkeypatch.setenv("XDG_CURRENT_DESKTOP", "ubuntu:GNOME")
+        # A normal left click to open the panel, then a right click for Quit.
+        monkeypatch.setattr(tray, "_right_button_down", Mock(side_effect=[False, True]))
     rendered = threading.Event()
     replied = threading.Event()
 
@@ -720,9 +726,12 @@ def test_dashboard_shares_tray_refresh_and_action_queue(monkeypatch, tmp_path):
         assert started.wait(timeout=5)
         sni = exported[tray.SNI_PATH]
         _dbus_call(sni, "SecondaryActivate", 100, 10)
-        _dbus_call(sni, "Activate", 123, 12)
-        replied.wait(timeout=5)
         menu = exported[tray.MENU_PATH]
+        if ubuntu:
+            _dbus_call(menu, "Event", 0, "opened", Variant("i", 0), 0)
+        else:
+            _dbus_call(sni, "Activate", 123, 12)
+        replied.wait(timeout=5)
         _dbus_call(menu, "Event", 0, "opened", Variant("i", 0), 0)
         quit_id = _find_dbus_item_id(menu, lambda lbl, _: lbl == "Quit")
         _dbus_call(menu, "Event", quit_id, "clicked", Variant("i", 0), 0)
@@ -732,11 +741,71 @@ def test_dashboard_shares_tray_refresh_and_action_queue(monkeypatch, tmp_path):
     assert tray.run(switcher) == 0
     driver.join(timeout=5)
     assert replied.is_set()
-    assert ("activate", 123, 12) in events
+    assert [event for event in events if event[0] == "activate"] == [
+        ("activate", -1, -1) if ubuntu else ("activate", 123, 12)
+    ]
     assert ("refresh", (None, True)) in events
     assert ("refresh", ()) in events
     assert ("render", 90) in events
     assert events.index(("set_auto", "claude", True)) < events.index(("close",))
+
+
+def test_ubuntu_redirects_only_root_open_and_releases_the_menu(monkeypatch):
+    from dbus_fast import Variant
+
+    model = tray.DBusMenuModel()
+    opened = Mock(return_value=True)
+    sni, menu = tray._build_dbus_interfaces(model, Mock(), Mock(), Mock(), on_menu_open=opened)
+    changes = []
+    monkeypatch.setattr(sni, "emit_properties_changed", lambda props, _: changes.append(props))
+    # GNOME also calls AboutToShow during registration, before any user click.
+    _dbus_call(menu, "AboutToShow", 0)
+    _dbus_call(menu, "Event", 42, "opened", Variant("i", 0), 0)
+    _dbus_call(menu, "Event", 42, "closed", Variant("i", 0), 0)
+    opened.assert_not_called()
+    _dbus_call(menu, "EventGroup", [[0, "opened", Variant("i", 0), 0]])
+    opened.assert_called_once_with()
+    assert changes == [{"Status": "Passive"}, {"Status": "Active"}]
+    assert model.publish([MenuRow("Still updates")]) is not None
+
+
+@pytest.mark.parametrize("classic", [False, True])
+def test_ubuntu_classic_or_missing_webkit_keeps_text_menu(monkeypatch, tmp_path, classic):
+    from dbus_fast import Variant
+
+    switcher, exported, started, events, _ = _run_linux_tray_harness(monkeypatch, tmp_path)
+    monkeypatch.setenv("XDG_CURRENT_DESKTOP", "ubuntu:GNOME")
+    monkeypatch.setattr(tray, "_right_button_down", lambda: False)
+
+    class MissingPanel:
+        ready = False
+
+        def __init__(self, submit, unavailable):
+            self.unavailable = unavailable
+
+        def toggle(self, x, y):
+            events.append(("attempt",))
+            self.unavailable()
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(tray, "LinuxPopover", MissingPanel)
+
+    def drive():
+        assert started.wait(timeout=5)
+        menu = exported[tray.MENU_PATH]
+        _dbus_call(menu, "Event", 0, "opened", Variant("i", 0), 0)
+        _dbus_call(menu, "Event", 0, "closed", Variant("i", 0), 0)
+        _dbus_call(menu, "Event", 0, "opened", Variant("i", 0), 0)
+        quit_id = _find_dbus_item_id(menu, lambda lbl, _: lbl == "Quit")
+        _dbus_call(menu, "Event", quit_id, "clicked", Variant("i", 0), 0)
+
+    driver = threading.Thread(target=drive, daemon=True)
+    driver.start()
+    assert tray.run(switcher, classic=classic) == 0
+    driver.join(timeout=5)
+    assert events.count(("attempt",)) == (0 if classic else 1)
 
 
 def test_run_executes_accepted_set_auto_before_quit(monkeypatch, tmp_path):
