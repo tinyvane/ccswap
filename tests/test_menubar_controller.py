@@ -778,3 +778,37 @@ def test_add_login_refuses_a_provider_whose_add_needs_a_terminal(env):
     assert ctl.add_login("codex") is False
     assert called == []
     assert "ccswap codex login" in env.alerts[-1][1]
+
+
+def test_status_tooltip_includes_all_active_providers_and_agy_groups(env):
+    agy_usage = {
+        "scoped": [
+            {"name": "Gemini Models · weekly", "group": "Gemini Models", "bucket_id": "gemini-weekly",
+             "bucket_name": "Weekly Limit Remaining", "window": "weekly", "pct": 76.0,
+             "resets_at": "2099-01-01T00:00:00Z"},
+            {"name": "Gemini Models · 5h", "group": "Gemini Models", "bucket_id": "gemini-5h",
+             "bucket_name": "Five Hour Limit Remaining", "window": "5h", "pct": 12.0,
+             "resets_at": "2099-01-01T00:00:00Z"},
+            {"name": "Claude and GPT models · weekly", "group": "Claude and GPT models",
+             "bucket_id": "3p-weekly", "bucket_name": "Weekly Limit Remaining", "window": "weekly",
+             "pct": 0.0},
+            {"name": "Claude and GPT models · 5h", "group": "Claude and GPT models",
+             "bucket_id": "3p-5h", "bucket_name": "Five Hour Limit Remaining", "window": "5h",
+             "pct": 0.0},
+        ]
+    }
+    env.sw["agy"].snapshot = snap((1, "g@x.com", agy_usage))
+    ctl = refreshed(env)
+    tip = ctl.status_tooltip(now=1_800_000_000)
+    assert tip.splitlines() == [
+        "ccswap: Claude Code",
+        "Claude Code (a): 5h 10% · 7d 20%",
+        "Codex (c): 5h 50% · 7d 60%",
+        "Antigravity (g):",
+        "  Gemini Models: 5h 12% · 7d 76%",
+        "  Claude and GPT models: 5h 0% · 7d 0%",
+    ]
+    assert ctl.set_quota_display("remaining")
+    tip_left = ctl.status_tooltip(now=1_800_000_000)
+    assert "  Gemini Models: 5h 88% left · 7d 24% left" in tip_left
+    assert "  Claude and GPT models: 5h 100% left · 7d 100% left" in tip_left

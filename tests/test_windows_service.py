@@ -179,10 +179,13 @@ def test_editable_guard_prevents_registry_write(win, monkeypatch, tmp_path):
 @pytest.mark.parametrize('on_h', ['runtime', 'launcher', 'package'])
 def test_installed_guard_rejects_h_drive(win, monkeypatch, on_h):
     import ccswap
+    import ntpath
     package = ('H:' if on_h == 'package' else 'C:') + '/tools/Lib/site-packages/ccswap/__init__.py'
     launcher = ('H:' if on_h == 'launcher' else 'C:') + '/Users/test/.local/bin/ccswap-tray.exe'
     runtime = ('H:' if on_h == 'runtime' else 'C:') + '/tools/Scripts/python.exe'
     monkeypatch.setattr(ccswap, '__file__', package)
+    # A POSIX abspath would prepend the working directory to H:/... .
+    monkeypatch.setattr(service, 'os', SimpleNamespace(path=ntpath))
     monkeypatch.setattr(service.shutil, 'which', lambda name: launcher)
     monkeypatch.setattr(sys, 'executable', runtime)
     with pytest.raises(ClaudeSwitchError, match='H:'):
@@ -596,7 +599,7 @@ def test_job_native_flags_assignment_and_handle_cleanup(monkeypatch):
 def test_resume_uses_retained_popen_handle(monkeypatch):
     import ctypes
     resume = Mock(return_value=0)
-    monkeypatch.setattr(ctypes, 'windll', SimpleNamespace(ntdll=SimpleNamespace(NtResumeProcess=resume)))
+    monkeypatch.setattr(ctypes, 'windll', SimpleNamespace(ntdll=SimpleNamespace(NtResumeProcess=resume)), raising=False)
     service._resume_process(SimpleNamespace(_handle=123))
     resume.assert_called_once_with(123)
     resume.return_value = -1

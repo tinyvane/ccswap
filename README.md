@@ -82,7 +82,11 @@ Optional [five-hour window warming](docs/auto-switching.md#optional-five-hour-wi
 
 **Menu bar (macOS).** `ccswap menubar` puts every provider's usage one click away: switch or add accounts, pick a switch strategy, turn auto-switch on and change settings from the popover. Each account also shows its use plan (`use now`, `after 14:30`, `blocked until Dec 9 08:00`), the same label as the `use` row in `ccswap list`. Turn on **Launch at login** in Settings to start the menu bar automatically when you sign in. It needs the extra: `uv tool install --force "ccswap[menubar]"`. Prefer a plain text menu? Set `menubar.style` to `classic`.
 
-**System tray (Windows).** Install with `uv tool install --force "ccswap[menubar]"`, then run `ccswap menubar` or the windowless `ccswap-tray` launcher. The tray shares the classic menu's Claude Code, Codex and Antigravity accounts and quotas, including Gemini Models 5h/weekly and Claude & GPT quotas. Left-click refreshes; right-click opens account actions and percentage display settings. Antigravity uses Windows Credential Manager. Use `ccswap menubar --install-service` for login startup and crash supervision, `--service-status` to inspect it, and `--uninstall-service` to stop and remove it. Startup requires a non-editable installation outside the source tree and H: drive. If Windows Startup Apps has disabled `ccswap-tray`, enable it there. Logs are in `~/.claude-swap-backup/tray.log` and `tray.stdout.log`.
+**System tray (Windows).** Install this build with `uv tool install --force ".[menubar]"` from the repository, then run `ccswap menubar` or the windowless `ccswap-tray` launcher. Left-click the tray icon to see the same Claude Code, Codex and Antigravity dashboard as on macOS. Click outside, press Esc or use × to hide the panel. The power button quits the tray. Right-click for the classic menu, including **Open dashboard** and **Refresh now**. Antigravity uses Windows Credential Manager.
+
+In Settings, **Show panel at startup** opens the dashboard when the tray starts. **Left click** lets you choose between opening the panel and refreshing usage. The panel uses Microsoft Edge WebView2 to display bundled files locally. If WebView2 is unavailable, the classic menu still works. Run `ccswap menubar --classic` for a menu-only session.
+
+Use `ccswap menubar --install-service` for login startup and crash supervision, `--service-status` to inspect it, and `--uninstall-service` to stop and remove it. Startup requires a non-editable installation outside the source tree and H: drive. If Windows Startup Apps has disabled `ccswap-tray`, enable it there. Logs are in `~/.claude-swap-backup/tray.log` and `tray.stdout.log`.
 
 **Status bar (Ubuntu / Linux).** Works on Ubuntu GNOME (via the built-in `ubuntu-appindicators` extension, X11 and Wayland) as well as KDE Plasma, XFCE, Waybar and other StatusNotifierItem panels, with no GTK/PyGObject C-extension build required:
 
@@ -160,8 +164,10 @@ npm install && npm run dev   # loads it into Raycast; stop with Ctrl+C, the comm
 
 ## Updating and uninstalling
 
+**Windows tray users:** The version notice checks PyPI. If you installed this fork from a local checkout, update the checkout first. Quit the tray and close any running ccswap sessions so Windows releases the launchers. In the updated repository, run `uv tool install --force ".[menubar]"`, check `ccswap --version`, then reopen `ccswap-tray`. If you installed a wheel, use the new wheel from this fork with the `[menubar]` extra. An old wheel cannot fetch a newer build.
+
 ```bash
-ccswap upgrade        # detects uv or pipx and upgrades
+ccswap upgrade        # detects uv or pipx; prints instructions on Windows
 
 ccswap purge          # remove all ccswap data, then:
 uv tool uninstall ccswap    # or: pipx uninstall ccswap

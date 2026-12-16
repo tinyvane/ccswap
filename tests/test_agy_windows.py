@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import ctypes
 import json
+import os
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -188,7 +189,8 @@ def test_windows_cred_target_utf8_roundtrip_and_limits(monkeypatch):
     fake = _FakeAdvapi()
     monkeypatch.setattr(windows_cred.sys, "platform", "win32")
     monkeypatch.setattr(windows_cred, "_advapi32", lambda: fake)
-    monkeypatch.setattr(windows_cred.ctypes, "get_last_error", lambda: fake.last_error)
+    # The mock provides this Windows-only ctypes function on every test platform.
+    monkeypatch.setattr(windows_cred.ctypes, "get_last_error", lambda: fake.last_error, raising=False)
 
     assert windows_cred.get_password("gemini", "antigravity") is None
     windows_cred.set_password("gemini", "antigravity", '{"hello":"世界"}')
@@ -240,6 +242,7 @@ def test_win32_agy_add_list_usage_and_switch(win_agy_provider, monkeypatch):
     monkeypatch.setattr(agy.spawn, "run", fake_run)
     monkeypatch.setenv("TEMP", r"C:\Temp")
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+    monkeypatch.setenv("AGY_CLI_DISABLE_AUTO_UPDATE", "false")
     monkeypatch.setattr(agy.winproc, "no_window_kwargs", lambda: {"creationflags": 0x08000000})
 
     payload = win_agy_provider.list_payload()
@@ -252,6 +255,8 @@ def test_win32_agy_add_list_usage_and_switch(win_agy_provider, monkeypatch):
     env = seen_calls[0]["kwargs"]["env"]
     assert env["SSH_TTY"] == "/dev/ccswap-usage"
     assert env["TEMP"] == r"C:\Temp"
+    assert all(call["kwargs"]["env"]["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true" for call in seen_calls)
+    assert os.environ["AGY_CLI_DISABLE_AUTO_UPDATE"] == "false"
     assert env["HTTPS_PROXY"] == "http://127.0.0.1:7890"
     assert seen_calls[0]["kwargs"].get("creationflags") == 0x08000000
 

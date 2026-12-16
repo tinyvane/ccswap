@@ -15,7 +15,7 @@ let w, doc, posts;
 
 // By default the fake bridge behaves like the app: frames are immediate and every action
 // gets its reply. Busy-state tests pass { live: true } and drive both by hand.
-function boot(p = payload(), { live = false } = {}) {
+function boot(p = payload(), { live = false, windows = false } = {}) {
   if (w) w.close(); // each window owns a 30 s setInterval
   const dom = new JSDOM(HTML, { runScripts: "outside-only", pretendToBeVisual: true });
   w = dom.window;
@@ -27,6 +27,7 @@ function boot(p = payload(), { live = false } = {}) {
     posts.push(JSON.parse(JSON.stringify(m)));
     if (!live && m.action !== "ready" && w.ccswap) w.ccswap.reply({ ok: true, action: m.action });
   } } } };
+  if (windows) w.chrome = { webview: { ...w.webkit.messageHandlers.ccswap, addEventListener() {} } };
   if (!live) w.requestAnimationFrame = (cb) => { cb(0); return 0; };
   w.Range.prototype.getBoundingClientRect = () => ({ width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0 });
   w.eval(fs.readFileSync(APP_JS, "utf8"));
@@ -50,6 +51,21 @@ const VIEWS = ["All", "Claude Code", "Codex", "Antigravity"];
 test("boot posts ready", () => {
   boot();
   assert.deepEqual(posts[0], { action: "ready" });
+});
+
+test("Windows offers instructions without posting an unsupported in-place upgrade", () => {
+  const p = payload();
+  p.update = { version: "9.9.9", instructions: "Quit the tray and install the new wheel." };
+  boot(p, { windows: true });
+  assert.match($("details summary").textContent, /9\.9\.9/);
+  click($("details summary"));
+  assert.ok($("details").open);
+  assert.ok($("details").textContent.includes(p.update.instructions));
+  assert.ok(!btn("Update"));
+  assert.deepEqual(posts, [{ action: "ready" }]);
+  boot(p);
+  click(btn("Update"));
+  assert.deepEqual(lastPost(), { action: "upgrade" });
 });
 
 test("header and provider strip are in every view, never a back button", () => {
@@ -511,4 +527,43 @@ test("the active account's main window is marked when it binds", () => {
   boot(p);
   open("Claude Code");
   assert.equal($$(".hero .name small").filter((s) => s.textContent.trim() === "binding").length, 1);
+});
+
+test("Antigravity grouped quotas render on Overview and per-group cards in detail tab", () => {
+  const soon = (min) => new Date(Date.now() + min * 60000).toISOString();
+  const p = payload();
+  p.providers[2].accounts[0].windows = [
+    { id: "Gemini Models/gemini-weekly/weekly", label: "Gemini Models · weekly", pct: 76.6,
+      durationS: 604800, resetsAt: soon(3000), scope: { group: "Gemini Models", bucket: "Weekly Limit Remaining" } },
+    { id: "Gemini Models/gemini-5h/5h", label: "Gemini Models · 5h", pct: 11.7,
+      durationS: 18000, resetsAt: soon(15), scope: { group: "Gemini Models", bucket: "Five Hour Limit Remaining" } },
+    { id: "Claude and GPT models/3p-weekly/weekly", label: "Claude and GPT models · weekly", pct: 0,
+      durationS: 604800, scope: { group: "Claude and GPT models", bucket: "Weekly Limit Remaining" } },
+    { id: "Claude and GPT models/3p-5h/5h", label: "Claude and GPT models · 5h", pct: 0,
+      durationS: 18000, scope: { group: "Claude and GPT models", bucket: "Five Hour Limit Remaining" } },
+  ];
+  boot(p);
+
+  const agyCard = $$("#view .pcard").find((c) => c.textContent.includes("Antigravity"));
+  const grows = [...agyCard.querySelectorAll(".grow")];
+  assert.equal(grows.length, 2);
+  assert.match(grows[0].textContent, /Gemini Models.*5h12%.*wk77%/);
+  assert.match(grows[1].textContent, /Claude and GPT models.*5h0%.*wk0%/);
+
+  open("Antigravity");
+  assert.equal($(".hero .name").textContent, "Gemini Models");
+  assert.equal($(".hero .pct").textContent, "77%");
+  const groupCard = (name) => $$("section.card:not(.hero)").find((c) => c.textContent.includes(name));
+  const geminiCard = groupCard("Gemini Models");
+  const thirdPartyCard = groupCard("Claude and GPT models");
+  assert.ok(geminiCard && thirdPartyCard);
+  assert.match(geminiCard.textContent, /5-hour.*12%.*Weekly.*77%/);
+  assert.match(thirdPartyCard.textContent, /5-hour.*0%.*No active window/);
+  assert.ok(!$("#view").textContent.includes("per-model"));
+  assert.ok(!/\b(null|undefined)\b/.test($("#view").textContent));
+
+  p.settings.quotaDisplay = "remaining";
+  w.ccswap.render(p);
+  assert.equal($(".hero .pct").textContent, "23% left");
+  assert.match(groupCard("Claude and GPT models").textContent, /100% left/);
 });

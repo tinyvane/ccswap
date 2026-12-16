@@ -59,6 +59,7 @@ from ccswap.menubar import (
     _usage_log_key,
     active_usage_age,
     engine_exit_applies,
+    format_status_tooltip,
     format_title,
     format_usage_log,
     health_label,
@@ -509,6 +510,19 @@ class MenuBarController:
         """Name of the provider the title shows, for the status item's tooltip."""
         spec = self.providers.get(self.title_provider())
         return spec.label if spec else "ccswap"
+
+    def status_tooltip(self, now: float | None = None) -> str:
+        """Multi-provider hover tooltip for the macOS status item."""
+        return format_status_tooltip(
+            self.title_label(),
+            [
+                (pid, spec.label, self.states[pid].adapted)
+                for pid, spec in self.providers.items()
+                if pid in self.states
+            ],
+            now=now,
+            mode=self.quota_display,
+        )
 
     def history(self) -> list[str]:
         try:

@@ -625,6 +625,78 @@ def format_title(
     return (f"{icon} " if icon else "") + " · ".join(segments)
 
 
+def _tooltip_window_figure(window: dict | None, now: float, mode: QuotaDisplay) -> str | None:
+    if not isinstance(window, dict):
+        return None
+    if oauth.window_reset_passed(window, now):
+        return "?"
+    pct = window.get("pct")
+    if isinstance(pct, (int, float)) and not isinstance(pct, bool):
+        return mode.label(pct)
+    return None
+
+
+def _group_tooltip_lines(usage: dict, now: float, mode: QuotaDisplay) -> list[str]:
+    """One compact summary line per grouped quota (e.g. Antigravity model groups)."""
+    groups: dict[str, dict[str, str]] = {}
+    for w in usage.get("scoped") or []:
+        if not isinstance(w, dict):
+            continue
+        group = w.get("group")
+        kind = w.get("window")
+        if not isinstance(group, str) or not group or kind not in ("5h", "weekly"):
+            continue
+        fig = _tooltip_window_figure(w, now, mode)
+        if fig is None:
+            continue
+        label = "5h" if kind == "5h" else "7d"
+        groups.setdefault(group, {})[label] = fig
+    lines: list[str] = []
+    for group, figs in groups.items():
+        parts = [f"{k} {figs[k]}" for k in ("5h", "7d") if k in figs]
+        if parts:
+            lines.append(f"  {group}: {' · '.join(parts)}")
+    return lines
+
+
+def format_status_tooltip(
+    title_label: str,
+    provider_snapshots: list[tuple[str, str, dict | None]],
+    *,
+    now: float | None = None,
+    mode: QuotaDisplay = QuotaDisplay(),
+) -> str:
+    """Multi-line status-item tooltip showing the title provider and every active provider's quota."""
+    now = time.time() if now is None else now
+    lines = [f"ccswap: {title_label}"]
+    for _pid, label, adapted in provider_snapshots:
+        if not adapted or adapted.get("active_email") is None:
+            continue
+        short = adapted.get("active_alias") or _local_part(adapted["active_email"])
+        usage = adapted.get("active_usage")
+        if isinstance(usage, str):
+            lines.append(f"{label} ({short}): {menu_note(usage)}")
+            continue
+        if not isinstance(usage, dict):
+            lines.append(f"{label} ({short}): usage unavailable")
+            continue
+        group_lines = _group_tooltip_lines(usage, now, mode)
+        if group_lines:
+            lines.append(f"{label} ({short}):")
+            lines.extend(group_lines)
+            continue
+        parts: list[str] = []
+        five = _tooltip_window_figure(usage.get("five_hour"), now, mode)
+        seven = _tooltip_window_figure(usage.get("seven_day") or usage.get("weekly"), now, mode)
+        if five is not None:
+            parts.append(f"5h {five}")
+        if seven is not None:
+            parts.append(f"7d {seven}")
+        summary = " · ".join(parts) if parts else usage_summary(usage, now, mode=mode)
+        lines.append(f"{label} ({short}): {summary}")
+    return "\n".join(lines)
+
+
 def format_usage_log(email: str, usage: dict | str | None) -> str | None:
     """A log line of an account's session (5h) and weekly (7d) limits.
 

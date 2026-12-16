@@ -323,22 +323,38 @@ def can_self_upgrade() -> bool:
     return _detect_install_method() in ("uv", "pipx") and sys.platform != "win32"
 
 
+def windows_update_hint() -> str:
+    """A PyPI release doesn't update a local fork or replace a running .exe."""
+    method = _detect_install_method()
+    prefix = "Quit the tray and close other ccswap windows. "
+    if method == "uv":
+        requirements = _read_receipt().get("requirements")
+        if not isinstance(requirements, list):
+            requirements = []
+        for req in requirements:
+            if not isinstance(req, dict) or req.get("name") != "ccswap":
+                continue
+            if req.get("directory") or req.get("editable"):
+                return (prefix + "Update your local checkout first, then run "
+                        "`uv tool upgrade ccswap --reinstall-package ccswap`.")
+            if req.get("path"):
+                return prefix + "Get the new wheel from this fork and install it with uv tool install --force."
+        return prefix + "Run `uv tool upgrade ccswap`."
+    if method == "pipx":
+        return prefix + "Run `pipx upgrade ccswap`."
+    return prefix + "Update your original installation or checkout, then reopen the tray."
+
+
 def check_for_update(current_version: str) -> str | None:
     """Return a notification string if a newer version exists, else None."""
     latest_version = available_update(current_version)
     if latest_version is None:
         return None
-    method = _detect_install_method()
-    direct = {
-        "uv": "uv tool upgrade ccswap",
-        "pipx": "pipx upgrade ccswap",
-    }.get(method or "")
-    if direct and sys.platform != "win32":
+    if sys.platform == "win32" and _detect_install_method():
+        hint = windows_update_hint()
+    elif can_self_upgrade():
         # ccswap upgrade actually performs the upgrade here.
         hint = "Run `ccswap upgrade` to update."
-    elif direct:
-        # Windows: ccswap upgrade only prints, so point at the real command.
-        hint = f"Run `{direct}` to update."
     else:
         # Unknown install method: ccswap upgrade shows manual instructions.
         hint = "Run `ccswap upgrade` for upgrade instructions."
@@ -581,7 +597,7 @@ def run_self_upgrade(current_version: str | None = None) -> int:
     # though the package itself updates. ccswap exits right after this, which
     # releases the lock, so the user can just run the command themselves.
     if sys.platform == "win32":
-        print(f"To upgrade ccswap on Windows, run:\n  {accent(' '.join(cmd))}")
+        print(accent(windows_update_hint()))
         if method == "uv":
             notice = held_back_release_notice(current_version)
             if notice:

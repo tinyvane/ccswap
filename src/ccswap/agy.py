@@ -256,9 +256,6 @@ def parse_usage(document: dict) -> dict:
                 fraction = bucket["remaining_fraction"]
                 window, reset = bucket["window"], bucket.get("reset_time")
                 bucket_id, bucket_name = bucket["id"], bucket["name"]
-                # A full, untouched bucket reports no reset time; it constrains nothing.
-                if reset is None and fraction == 1 and not isinstance(fraction, bool):
-                    continue
                 if (
                     isinstance(fraction, bool)
                     or not isinstance(fraction, (int, float))
@@ -268,21 +265,30 @@ def parse_usage(document: dict) -> dict:
                     or not isinstance(window, str) or not window
                     or not isinstance(bucket_id, str)
                     or not isinstance(bucket_name, str)
-                    or not isinstance(reset, str)
+                    or (reset is not None and not isinstance(reset, str))
                 ):
                     raise ValueError
-                parsed_reset = datetime.fromisoformat(reset.replace("Z", "+00:00"))
-                if parsed_reset.tzinfo is None:
-                    raise ValueError
-                windows.append({
+                if reset == "":
+                    reset = None
+                if reset is None:
+                    # Newer agy CLI omits reset_time only for unused (100% remaining) buckets.
+                    if fraction != 1:
+                        raise ValueError
+                else:
+                    parsed_reset = datetime.fromisoformat(reset.replace("Z", "+00:00"))
+                    if parsed_reset.tzinfo is None:
+                        raise ValueError
+                entry = {
                     "name": f"{name} · {window}",
                     "group": name,
                     "bucket_id": bucket_id,
                     "bucket_name": bucket_name,
                     "window": window,
                     "pct": (1 - fraction) * 100,
-                    "resets_at": reset,
-                })
+                }
+                if reset is not None:
+                    entry["resets_at"] = reset
+                windows.append(entry)
         if not windows:
             raise ValueError
         return {"scoped": windows}
@@ -768,6 +774,9 @@ class AgyAccountSwitcher:
                 "http_proxy", "https_proxy", "no_proxy", "all_proxy",
             ) if key in os.environ}
             env.update(HOME=str(home), USERPROFILE=str(home), SSH_TTY="/dev/ccswap-usage")
+            # Each quota check gets a fresh HOME, bypassing the CLI updater debounce.
+            # Exclude the detached updater here only. An interactive agy keeps its own policy.
+            env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
             if deadline <= time.monotonic():
                 raise _UsageSkipped
             # The child may rotate its refresh token before returning or crashing.
@@ -1059,10 +1068,17 @@ class AgyAccountSwitcher:
                     raise ValueError
                 if not isinstance(window["window"], str) or not window["window"]:
                     raise ValueError
-                if any(not isinstance(window[key], str) for key in ("name", "group", "bucket_id", "bucket_name", "resets_at")):
+                if any(not isinstance(window[key], str) for key in ("name", "group", "bucket_id", "bucket_name")):
                     raise ValueError
-                if datetime.fromisoformat(window["resets_at"].replace("Z", "+00:00")).tzinfo is None:
-                    raise ValueError
+                resets_at = window.get("resets_at")
+                if resets_at is None:
+                    if pct != 0:
+                        raise ValueError
+                else:
+                    if not isinstance(resets_at, str):
+                        raise ValueError
+                    if datetime.fromisoformat(resets_at.replace("Z", "+00:00")).tzinfo is None:
+                        raise ValueError
         except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
             raise AgyError("Invalid Antigravity usage cache") from None
 
@@ -1178,7 +1194,8 @@ class AgyAccountSwitcher:
             for account in snapshot.accounts:
                 print(f"{account.number}  {account.email}")
                 for window in (account.usage.last_good or {}).get("scoped", []):
-                    print(f"  {window['name']}: {mode.label(window['pct'])}; resets {window['resets_at']}")
+                    reset = f"; resets {window['resets_at']}" if window.get("resets_at") else ""
+                    print(f"  {window['name']}: {mode.label(window['pct'])}{reset}")
                 if account.usage.last_error:
                     print(f"  {account.usage.last_error}")
         return payload

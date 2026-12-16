@@ -620,10 +620,14 @@ def test_run_executes_accepted_set_auto_before_quit(monkeypatch, tmp_path):
     def drive():
         assert started.wait(timeout=5)
         menu = exported[tray.MENU_PATH]
+        # Opening the menu pins the layout while the ticker republishes it.
+        _dbus_call(menu, "Event", 0, "opened", Variant("i", 0), 0)
         toggle_id = _find_dbus_item_id(menu, lambda lbl, _: lbl == "Auto-switch Claude Code accounts")
-        quit_id = _find_dbus_item_id(menu, lambda lbl, _: lbl == "Quit")
-        assert toggle_id is not None and quit_id is not None
+        assert toggle_id is not None
         _dbus_call(menu, "Event", toggle_id, "clicked", Variant("i", 0), 0)
+        _dbus_call(menu, "Event", 0, "opened", Variant("i", 0), 0)
+        quit_id = _find_dbus_item_id(menu, lambda lbl, _: lbl == "Quit")
+        assert quit_id is not None
         _dbus_call(menu, "Event", quit_id, "clicked", Variant("i", 0), 0)
 
     driver = threading.Thread(target=drive, daemon=True)
@@ -649,6 +653,7 @@ def test_run_quiesce_timeout_drains_engines_notifies_and_exits_nonzero(monkeypat
     def drive():
         assert started.wait(timeout=5)
         menu = exported[tray.MENU_PATH]
+        _dbus_call(menu, "Event", 0, "opened", Variant("i", 0), 0)
         quit_id = _find_dbus_item_id(menu, lambda lbl, _: lbl == "Quit")
         assert quit_id is not None
         _dbus_call(menu, "Event", quit_id, "clicked", Variant("i", 0), 0)

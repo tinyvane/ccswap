@@ -246,6 +246,11 @@ def test_windows_menu_rows_include_antigravity_and_filter_macos_only():
     # macOS-only popover and upgrade actions must be filtered out on Windows
     assert not any(r.action == "set_display" and r.args == ("style", "popover") for r in flat)
     assert not any(r.action == "start_upgrade" for r in flat)
+    help_row = next(r for r in flat if r.action == "update_help")
+    assert "9.9.9" in help_row.label
+    ui = Mock()
+    assert tray._activate_row(ctrl, ui, help_row, Mock())
+    assert "Quit the tray" in ui.alert.call_args.args[1]
     assert not any(r.action == "set_launch_at_login" for r in flat)
     # Refresh now is default left-click action
     refresh_rows = [r for r in flat if r.action == "refresh"]
@@ -603,6 +608,7 @@ def test_supervisor_does_not_restart_after_user_quit_drain_timeout(monkeypatch, 
     from ccswap import windows_service as service
 
     monkeypatch.setattr(service.sys, "platform", "win32")
+    monkeypatch.setattr(service.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
     monkeypatch.setattr(service, "acquire_mutex", lambda name: 99)
     monkeypatch.setattr(service, "release_mutex", lambda handle: None)
     monkeypatch.setattr(service, "_tray_running", lambda: False)

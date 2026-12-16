@@ -389,6 +389,7 @@ def test_inactive_refresh_persists_even_on_usage_failure(provider, monkeypatch, 
         assert env["USERPROFILE"] == env["HOME"]
         assert "ANTIGRAVITY_API_KEY" not in env
         assert env["SSH_TTY"] == "/dev/ccswap-usage"
+        assert env["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
         assert 0 < kwargs["timeout"] <= 45
         assert kwargs["stdin"] == subprocess.DEVNULL
         home = Path(env["HOME"])
@@ -419,6 +420,7 @@ def test_active_usage_recaptures_native_refresh(provider, monkeypatch):
         assert env["HOME"] != str(Path.home())
         assert env["USERPROFILE"] == env["HOME"]
         assert env["SSH_TTY"] == "/dev/ccswap-usage"
+        assert env["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
         assert kwargs["stdin"] == subprocess.DEVNULL
         provider._write(Path(env["HOME"]) / agy._RELATIVE_AUTH, refreshed)
         return SimpleNamespace(returncode=0, stdout=json.dumps(quota()))
@@ -601,6 +603,44 @@ def test_list_json_row_gives_unknown_window_no_length_or_weekly_pace(provider, m
     assert "aheadOfPace" not in scoped and "expectedPct" not in scoped
 
 
+def test_parse_usage_accepts_unused_buckets_without_reset_time(provider, monkeypatch, capsys):
+    document = quota()
+    # Newer agy CLI omits reset_time on unused 100%-remaining buckets.
+    del document["command"]["data"]["groups"][1]["buckets"][0]["reset_time"]
+    document["command"]["data"]["groups"][1]["buckets"][1]["reset_time"] = ""
+    document["command"]["data"]["groups"][1]["buckets"][0]["remaining_fraction"] = 1
+    document["command"]["data"]["groups"][1]["buckets"][1]["remaining_fraction"] = 1
+    parsed = agy.parse_usage(document)
+    by_name = {w["name"]: w for w in parsed["scoped"]}
+    assert "resets_at" not in by_name["Claude and GPT models · weekly"]
+    assert "resets_at" not in by_name["Claude and GPT models · 5h"]
+    assert by_name["Claude and GPT models · weekly"]["pct"] == 0
+    assert by_name["Gemini Models · weekly"]["resets_at"] == "2030-01-01T00:00:00Z"
+
+    # Cache validation and CLI status printing handle omitted resets_at cleanly.
+    native(auth())
+    provider.add_account()
+    monkeypatch.setattr(
+        agy.spawn, "run",
+        lambda *a, **k: SimpleNamespace(returncode=0, stdout=json.dumps(document), stderr=""),
+    )
+    capsys.readouterr()
+    payload = provider.usage_status()
+    assert payload["accounts"][0]["error"] is None
+    assert len(payload["accounts"][0]["usage"]["scoped"]) == 5
+    out = capsys.readouterr().out
+    assert "Claude and GPT models · weekly: 0%" in out
+    assert "resets None" not in out
+
+
+@pytest.mark.parametrize("bad_reset", [123, "not-a-timestamp", "2030-01-01T00:00:00"])
+def test_malformed_reset_time_is_still_rejected(bad_reset):
+    document = quota()
+    document["command"]["data"]["groups"][0]["buckets"][0]["reset_time"] = bad_reset
+    with pytest.raises(agy.AgyError, match="quota"):
+        agy.parse_usage(document)
+
+
 def test_cli_json_includes_usage_and_safe_error_envelope(provider, monkeypatch, capsys, provider_factory):
     two_accounts(provider)
     capsys.readouterr()
@@ -696,6 +736,9 @@ def test_cli_subprocess_file_backend_round_trip(tmp_path):
     env = {"HOME": str(home), "USERPROFILE": str(home), "SSH_TTY": "/dev/synthetic",
            "PATH": os.environ.get("PATH", ""), "TERM": "dumb", "NO_COLOR": "1",
            "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+    if os.name == "nt":
+        # Windows needs SystemRoot to load Winsock even during an isolated asyncio import.
+        env["SystemRoot"] = os.environ["SystemRoot"]
 
     def command(*args):
         result = subprocess.run([sys.executable, "-m", "ccswap", "agy", *args],
@@ -1540,6 +1583,7 @@ def test_active_usage_without_rotation_never_writes_native(provider, monkeypatch
         assert env["HOME"] != str(Path.home())
         assert env["USERPROFILE"] == env["HOME"]
         assert env["SSH_TTY"] == "/dev/ccswap-usage"
+        assert env["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
         assert "SSH_CLIENT" not in env and "SSH_CONNECTION" not in env
         assert kwargs["stdin"] == subprocess.DEVNULL
         seen_homes.append(Path(env["HOME"]))
@@ -1567,6 +1611,7 @@ def test_active_usage_rotation_on_ssh_file_backend(provider, monkeypatch):
         env = kwargs["env"]
         assert env["HOME"] != str(Path.home())
         assert env["SSH_TTY"] == "/dev/ccswap-usage"
+        assert env["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
         assert "SSH_CLIENT" not in env and "SSH_CONNECTION" not in env
         provider._write(Path(env["HOME"]) / agy._RELATIVE_AUTH, refreshed)
         return SimpleNamespace(returncode=0, stdout=json.dumps(quota()))
@@ -3211,13 +3256,13 @@ def test_agy_stage_lock_outwaits_account_lock_held_by_usage_poll(provider, tmp_p
     assert stage_timeout > account_timeout
 
 
-def test_parse_usage_skips_full_bucket_without_reset_time():
+def test_parse_usage_keeps_full_bucket_without_reset_time():
     data = quota()
     bucket = data["command"]["data"]["groups"][1]["buckets"][1]
     bucket.update(remaining_fraction=1, reset_time=None)
     parsed = agy.parse_usage(data)
     names = [window["name"] for window in parsed["scoped"]]
-    assert "Claude and GPT models · 5h" not in names
+    assert "Claude and GPT models · 5h" in names
     assert "Claude and GPT models · weekly" in names
 
 
@@ -3228,10 +3273,10 @@ def test_parse_usage_rejects_missing_reset_time_on_used_bucket():
         agy.parse_usage(data)
 
 
-def test_parse_usage_skips_full_bucket_with_reset_time_absent():
+def test_parse_usage_keeps_full_bucket_with_reset_time_absent():
     data = quota()
     bucket = data["command"]["data"]["groups"][1]["buckets"][1]
     bucket["remaining_fraction"] = 1
     del bucket["reset_time"]
     names = [window["name"] for window in agy.parse_usage(data)["scoped"]]
-    assert "Claude and GPT models · 5h" not in names
+    assert "Claude and GPT models · 5h" in names

@@ -884,6 +884,23 @@ class TestRunSelfUpgradeWindows:
     """On Windows the running .exe is locked, so we never upgrade in place --
     we print the command for the user to run themselves and exit 1."""
 
+    @pytest.mark.parametrize("source, expected", [
+        ("directory", "Update your local checkout first"),
+        ("path", "new wheel"),
+    ])
+    def test_local_build_explains_source_before_reinstall(self, monkeypatch, capsys, source, expected):
+        monkeypatch.setattr("ccswap.update_check._detect_install_method", lambda: "uv")
+        monkeypatch.setattr("ccswap.update_check._read_receipt", lambda: {
+            "requirements": [{"name": "ccswap", source: "C:/tools/ccswap"}],
+        })
+        monkeypatch.setattr("ccswap.update_check.available_update", lambda current: "1.9.1")
+        assert expected in check_for_update("1.4.0")
+        assert run_self_upgrade("1.4.0") == 1
+        message = capsys.readouterr().out
+        assert expected in message and "Quit the tray" in message
+        if source == "path":
+            assert "uv tool upgrade" not in message
+
     @patch("ccswap.update_check.subprocess.run")
     @patch("ccswap.update_check._detect_install_method", return_value="uv")
     def test_uv_prints_command_and_does_not_run(self, mock_detect, mock_run, capsys):
