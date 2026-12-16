@@ -1,5 +1,29 @@
 # Codex CLI accounts
 
+## Model preferences for launchers
+
+Save a default model and reasoning effort, then override them for a named workload.
+
+```bash
+ccswap codex model set default gpt-5.4 medium
+ccswap codex model set review gpt-5.4 high
+ccswap codex model get review
+ccswap codex model list
+ccswap codex model unset review
+```
+
+The first lookup prints `{"effort": "high", "model": "gpt-5.4", "source": "review"}`.
+After you remove the override, the same lookup returns the default. If neither
+entry exists, the command exits with status 2. Use `get review --plain` to
+read the model and effort as two space-separated fields.
+
+These preferences live in `codex-models.json` under the ccswap backup root
+and apply across accounts. Launchers opt in by reading the settings before
+each job. Saved preferences leave Codex configuration and existing sessions
+alone. Choose a model and effort your account supports.
+
+## Save and switch accounts
+
 `ccswap` can also save and switch Codex CLI logins. Log into each account with `codex login`, then save it before logging into the next one:
 
 ```bash
@@ -18,6 +42,7 @@ ccswap codex switch --strategy best
 ccswap codex switch --strategy next-available
 ccswap codex switch --strategy consume-first
 ccswap codex auto --once            # switch when active quota reaches the threshold
+ccswap codex check                  # exit 0 if Codex can start on plan quota, 75 if it would spend credits
 ccswap codex remove 2
 ccswap codex disable 2              # skip account 2 when switching; `enable 2` undoes it
 ccswap codex standby 2              # use account 2 only when no regular one has room; `--unset` undoes it, bare `standby` lists
@@ -35,6 +60,49 @@ Codex must use its documented file credential store. If your `~/.codex/config.to
 
 Usage checks, banked-reset calls and warm-up requests carry the saved account's login, so ccswap sends them only over HTTPS to `chatgpt.com` or `chat.openai.com`. A `chatgpt_base_url` in `config.toml` that points anywhere else turns those calls into an error instead. If a server answers with a redirect, the login headers are not sent on to the new address.
 
+## Credit guard
+
+Once a Codex account's 5-hour or weekly quota is used up, Codex keeps working on paid credits without asking. `ccswap codex check` lets anything that starts Codex refuse first:
+
+```bash
+ccswap codex check           # "Codex allowed: ..." and exit 0, or a refusal on stderr
+ccswap codex check --json    # {allowed, reason, account, weeklyUsed, fiveHourUsed, creditsBalance, readingAge}
+```
+
+| Exit | Meaning |
+|------|---------|
+| 0 | The active account has quota left. |
+| 75 | The 5-hour or weekly window is at 98% or more, or the plan allowance is used up while the account has credits. Starting Codex now would spend credits. |
+| 69 | No fresh reading (the fetch failed, the reading has no quota windows), or the active login isn't a saved account. The gate fails closed; run `ccswap codex add` if no account is saved. |
+
+The check uses the active account's snapshot (below) when it is younger than `autoswitch.intervalSeconds` plus the 180-second serve window plus a minute, capped at 5 minutes, and otherwise fetches once. Run `ccswap auto` with `autoswitch.codex true` (or `--codex`) to keep that snapshot fresh, so launches decide without a network call.
+
+`--override` records a launch the user chose to make past a refusal (75 or 69): it appends a JSON line to `<backup>/codex/credit-overrides.log` and sends the `codex-credit-override` notification every time. It never changes the exit code; the caller decides to launch anyway.
+
+With `autoswitch.codex` on, `ccswap auto` also watches each account's credit balance and sends `codex-credits-spent` when it goes down, at most once an hour per account. A top-up raises the baseline without a notification. The baseline is kept in `codex_autoswitch_state.json`, so a restart neither misses a drop nor repeats an old one.
+
+## Measure a Codex launch
+
+This command makes live requests on the active account and consumes quota.
+It runs one request by default. For two batches of two concurrent requests, use
+
+```bash
+ccswap codex bench --model gpt-5.4 --effort medium --runs 4 --parallel 2
+```
+
+Each job runs an ephemeral, read-only Codex session in a separate temporary
+directory with user configuration disabled. It asks for a fixed OK response.
+The JSON report includes the model and effort from the CLI header, elapsed
+time per job and successful launches per minute. The header describes the
+client's settings. It cannot verify backend routing or answer quality.
+
+The limit is 12 requests and four concurrent jobs. Before each batch the
+credit guard checks the active account. A refusal stops further requests
+with exit 69 or 75. A check cannot reserve quota for concurrent jobs.
+Run from the default Codex home with `CODEX_HOME` unset and keep the same
+account active. A timeout after 90 seconds, failed reply, missing header or
+settings mismatch stops the run after the current batch and returns exit 1.
+
 ## Usage snapshots on disk
 
 After a Codex quota fetch, ccswap saves a sanitized snapshot to `<backup>/codex/usage-N.json`, where `N` is the saved account number. This follows Antigravity's per-slot `usage-N.json` convention and keeps the file beside Codex's `sequence.json`. A dashboard that only reads files can read these snapshots without opening credentials or calling an API. See [storage locations](how-it-works.md#where-ccswap-stores-data) for `<backup>` on each platform.
@@ -46,7 +114,7 @@ Each file has `schemaVersion: 1`, `number`, `email` and `planType` (the labels a
 | `fetchedAt` | Unix seconds at the start of the last successful fetch, or `null` before any success. |
 | `windows` | Available `weekly` and `fiveHour` objects with `usedPercent`, `windowMinutes` and optional `resetsAt` (UTC ISO 8601). Durations are 10080 and 300 minutes, following the client's existing window classification and legacy fallback when the API omits durations. |
 | `credits` | Available `hasCredits`, `unlimited` and numeric `balance` fields, or `null`. |
-| `allowance` | Available `remaining`, `limit` and `resetsAt` fields, or `null`. |
+| `allowance` | Available `remaining`, `limit`, `resetsAt` and `limitReached` fields, or `null`. |
 | `bankedResets` | Available `count` and `earliestExpiry` (UTC ISO 8601) fields, or `null`. |
 | `lastError` | The newest failed attempt newer than the retained successful attempt, otherwise `null`. Success wins at equal timestamps. For example, `{ "class": "CodexUsageError", "attemptedAt": 1800000061.0 }`, with Unix seconds for the failed attempt. Class labels use an explicit allowlist with `Exception` as the fallback; no exception message is saved. |
 

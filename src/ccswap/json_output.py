@@ -42,6 +42,8 @@ USAGE_RELOGIN_REQUIRED = "re-login needed"
 # (stash the foreign credential, restore the slot's backup), so autoswitch
 # should treat the active as unknown-headroom and fail over.
 USAGE_FOREIGN_CREDENTIAL = "foreign credential"
+USAGE_PILOT_EXPIRED = "pilot expired"
+USAGE_REFRESH_CONFLICT = "refresh conflict"
 
 
 def _window_to_json(entry: dict) -> dict:
@@ -97,13 +99,15 @@ def _weekly_window_to_json(entry: dict, fetched_at: float | None) -> dict:
 
 def _scoped_window_to_json(entry: dict, fetched_at: float | None) -> dict:
     """Project a scoped window, carrying its name and, for Antigravity, its
-    ``window`` ("5h" or "weekly"). A 5h bucket gets no weekly pace fields.
+    ``window`` ("5h", "weekly", or a newer name Antigravity sends). Only
+    weekly windows get weekly pace fields.
 
     ``probeAfter`` marks a row the header probe read as spent and keeps
     until then instead of asking again (``oauth._add_scoped_limits``). It
     survives export so a machine importing the reading keeps it too.
     """
-    if entry.get("window") == "5h":
+    # Weekly pace only fits a 7-day window; an unknown Antigravity window gets none.
+    if entry.get("window", "weekly") != "weekly":
         out = _window_to_json(entry)
     else:
         out = _weekly_window_to_json(entry, fetched_at)
@@ -182,6 +186,8 @@ def usage_to_json(usage: dict, fetched_at: float | None = None) -> dict:
             spend_out["resetsAt"] = spend["resets_at"]
         if spend.get("limit_reached"):
             spend_out["limitReached"] = True
+        if spend.get("unlimited"):
+            spend_out["unlimited"] = True
         cell = oauth.fresh_reset_strings(spend)
         if cell:
             spend_out["countdown"], spend_out["clock"] = cell
@@ -213,6 +219,7 @@ def usage_to_json(usage: dict, fetched_at: float | None = None) -> dict:
 
 _DURATION_5H_S = 5 * 3600
 _DURATION_7D_S = 7 * 24 * 3600
+_DURATION_30D_S = 30 * 24 * 3600
 
 
 def usage_windows(usage: dict, fetched_at: float | None = None) -> list[dict]:
@@ -224,11 +231,11 @@ def usage_windows(usage: dict, fetched_at: float | None = None) -> list[dict]:
     """
     out: list[dict] = []
 
-    def add(wid: str, label: str, entry: dict, duration: int, scope: dict | None) -> None:
+    def add(wid: str, label: str, entry: dict, duration: int | None, scope: dict | None) -> None:
         body = (
-            _window_to_json(entry)
-            if duration == _DURATION_5H_S
-            else _weekly_window_to_json(entry, fetched_at)
+            _weekly_window_to_json(entry, fetched_at)
+            if duration == _DURATION_7D_S
+            else _window_to_json(entry)
         )
         out.append(
             {"id": wid, "label": label, "pct": body.pop("pct"), **body,
@@ -242,7 +249,12 @@ def usage_windows(usage: dict, fetched_at: float | None = None) -> list[dict]:
     if "weekly" in usage:
         add("weekly", "Weekly", usage["weekly"], _DURATION_7D_S, None)
     for entry in usage.get("scoped", ()):
-        duration = _DURATION_5H_S if entry.get("window") == "5h" else _DURATION_7D_S
+        # An Antigravity window we don't know has no known length: null, and no weekly pace.
+        duration = {
+            "5h": _DURATION_5H_S,
+            "weekly": _DURATION_7D_S,
+            "30d": _DURATION_30D_S,
+        }.get(entry.get("window", "weekly"))
         if "group" in entry:
             window = entry.get("window", "weekly")
             # Groups can share a bucket, so the group is part of the id.
@@ -318,11 +330,22 @@ def usage_from_json(usage: object) -> dict:
         )
     if "spend" in usage:
         spend = usage["spend"]
-        out_spend = _window_from_json(spend, "spend")
-        for key in ("used", "limit"):
-            if not _is_number(spend.get(key)):
-                raise ValueError(f"spend.{key} must be a number")
-            out_spend[key] = float(spend[key])
+        if not isinstance(spend, dict):
+            raise ValueError("spend must be an object")
+        unlimited = spend.get("unlimited") is True
+        if "unlimited" in spend and not isinstance(spend["unlimited"], bool):
+            raise ValueError("spend.unlimited must be a boolean")
+        out_spend = _window_from_json(spend, "spend", nullable=unlimited)
+        if not _is_number(spend.get("used")):
+            raise ValueError("spend.used must be a number")
+        out_spend["used"] = float(spend["used"])
+        if unlimited and spend.get("limit") is None:
+            out_spend["limit"] = None
+            out_spend["unlimited"] = True
+        else:
+            if not _is_number(spend.get("limit")):
+                raise ValueError("spend.limit must be a number")
+            out_spend["limit"] = float(spend["limit"])
         if not isinstance(spend.get("currency"), str):
             raise ValueError("spend.currency must be a string")
         out_spend["currency"] = spend["currency"]
@@ -437,6 +460,10 @@ def usage_fields(
         return "relogin_required", None
     if entry == USAGE_FOREIGN_CREDENTIAL:
         return "foreign_credential", None
+    if entry == USAGE_PILOT_EXPIRED:
+        return "pilot_expired", None
+    if entry == USAGE_REFRESH_CONFLICT:
+        return "refresh_conflict", None
     if isinstance(entry, str):
         return "no_credentials", None
     return "unavailable", None
@@ -565,6 +592,7 @@ def account_row(
     standby: bool = False,
     login_expires_at: str | None = None,
     subscription_plan: dict | None = None,
+    use_plan: dict | None = None,
 ) -> dict:
     """A full account row for ``--list``. ``backoff_until`` is the live
     backoff only; a lapsed one is the caller's to withhold."""
@@ -599,6 +627,15 @@ def account_row(
     # (see ``subscription``); a slot never fetched emits no key at all.
     if subscription_plan:
         row["plan"] = subscription_plan_fields(subscription_plan)
+    # Additive field: the account's label in the use plan (``use_plan``).
+    if use_plan:
+        until = use_plan["until"]
+        unused = use_plan["unused_pct"]
+        row["usePlan"] = {
+            "state": use_plan["state"],
+            "until": None if until is None else _timestamp(until),
+            "unusedPct": None if unused is None else round(unused, 1),
+        }
     row.update(usage_extra)
     row.update(usage_schedule_fields(next_poll_at, last_429_at, backoff_until))
     return row

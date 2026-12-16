@@ -62,7 +62,7 @@ def test_one_section_per_provider_in_order():
     labels = [s.label for s in PROVIDERS.values()]
     headers = [r.label.split("  ·")[0] for r in rows if r.action is None and not r.children
                and r.label.split("  ·")[0] in labels]
-    assert headers == ["Claude Code", "Codex", "Antigravity"]
+    assert headers == ["Claude Code", "Codex", "Antigravity", "OpenCode Ultra"]
     sw = [r for r in rows if r.action == "switch_to"]
     assert [(r.args, r.state) for r in sw] == [
         (("claude", 1), True), (("codex", 1), True), (("codex", 2), False), (("agy", 1), True)]
@@ -93,7 +93,7 @@ def test_usage_only_provider_has_no_switch_action(monkeypatch):
 def test_title_shows_submenu_and_auto_toggles():
     rows = mc.menu_spec(Fake())
     (title,) = _find(rows, "Title shows")
-    assert [c.label for c in title.children] == ["Auto", "Claude Code", "Codex", "Antigravity"]
+    assert [c.label for c in title.children] == ["Auto", "Claude Code", "Codex", "Antigravity", "OpenCode Ultra"]
     assert [c.args[1] for c in title.children if c.state] == ["codex"]
     toggles = [r for r in _walk(rows) if r.action == "set_auto"]
     assert [(r.args, r.state) for r in toggles] == [(("claude", False), True), (("codex", True), False)]
@@ -142,15 +142,17 @@ def test_paint_glyph_falls_back_when_the_image_cannot_be_built():
 def test_use_popover_saves_then_restarts_in_the_popover(monkeypatch):
     monkeypatch.setitem(sys.modules, "rumps", SimpleNamespace(alert=lambda **kw: 1))
     row = mc.MenuRow("Use popover", action="set_display", args=("style", "popover"))
+    from ccswap import menubar_controller
+
     execs, alerts, quiet = [], [], [False]
-    monkeypatch.setattr(mc.os, "execv", lambda path, argv: execs.append(argv))
+    monkeypatch.setattr(menubar_controller, "relaunch", lambda python, args: execs.append([python, *args]))
     ctl = SimpleNamespace(set_display=lambda *a: False, quiesce=lambda: quiet[0],
                           alert=lambda *a: alerts.append(a))
     assert mc._activate(ctl, row) and execs == []  # the save failed: stay
     ctl.set_display = lambda *a: True
     assert mc._activate(ctl, row) and execs == [] and len(alerts) == 1  # still busy: no restart
     quiet[0] = True
-    assert mc._activate(ctl, row) and execs == [[sys.executable, "-m", "ccswap", "menubar"]]
+    assert mc._activate(ctl, row) and execs == [[sys.executable, "menubar"]]
 
 
 def test_classic_threshold_uses_the_quota_display_chosen_in_settings():
@@ -165,3 +167,15 @@ def test_classic_threshold_uses_the_quota_display_chosen_in_settings():
     assert [row.args for row in labels.children if row.state] == [("left",)]
     threshold = next(row for row in rows if row.label == "Switch at 5% left")
     assert [(row.label, row.args) for row in threshold.children if row.state] == [("5% left", (95,))]
+
+
+def test_account_label_carries_use_plan():
+    state = _state(_acc(1, "a@x.com", True), _acc(2, "b@x.com"))
+    state.snapshot = SimpleNamespace(accounts=[
+        SimpleNamespace(number=1, use_plan={"state": "use-now", "until": None}),
+        SimpleNamespace(number=2, use_plan={"state": "later"}),
+    ])
+    fake = Fake()
+    fake.states["claude"] = state
+    labels = [r.label for r in _walk(mc.menu_spec(fake)) if r.action == "switch_to" and r.args[0] == "claude"]
+    assert labels[0].endswith("5h 10% · use now") and labels[1].endswith("5h 10%")

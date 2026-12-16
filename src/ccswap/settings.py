@@ -116,10 +116,16 @@ class AutoSwitchSettings:
     # Account to move to once every account is spent, while it has extra-usage
     # credits left. Stored like ``home_account``. None = off.
     credit_fallback: str | None = None
+    # Allow creditFallback to park on an account with unlimited (uncapped)
+    # extra-usage spend. Off by default so paid overage never runs uncapped.
+    credit_fallback_allow_unlimited: bool = False
     # Also switch the shared Antigravity login from ``ccswap auto``, using the
     # same threshold, gates, cooldown and strategy on its Gemini quota.
     # Opt-in like Codex auto-switching.
     antigravity: bool = False
+    # Also run the Codex engine from ``ccswap auto``: keeps Codex usage
+    # snapshots fresh for ``ccswap codex check`` and alerts on credit spend.
+    codex_auto: bool = False
     # Real, quota-consuming Antigravity prompts; deliberately opt-in.
     antigravity_warmup: bool = False
 
@@ -138,12 +144,15 @@ class UiSettings:
     mask: bool = False
     star_prompt: bool = True
     org_tag: str = "auto"
+    usage_bars: bool = True
     quota_display: QuotaDirection = QuotaDirection.USED
     quota_labels: QuotaLabels = QuotaLabels.LEFT
 
     @property
     def effective_quota_display(self) -> QuotaDisplay:
-        return QuotaDisplay(quota_display_override.get() or self.quota_display, self.quota_labels)
+        return QuotaDisplay(
+            quota_display_override.get() or self.quota_display, self.quota_labels, self.usage_bars
+        )
 
 
 @dataclass(frozen=True)
@@ -162,6 +171,9 @@ class ClaudeIntegrationSettings:
 
     statusline: bool = False
     mod: bool = False
+    # Stored here, and mirrored into Claude Code's env by
+    # ``claude_integration.apply_disable_account_dialog``.
+    disable_account_dialog: bool = False
 
 
 @dataclass(frozen=True)
@@ -178,6 +190,9 @@ class RunSettings:
 
     share_history: bool = False
     auto_pick: bool = False
+    fail_closed: bool = False
+    reserve_percent_5h: float = 0.0
+    reserve_percent_7d: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -250,7 +265,7 @@ class HistorySettings:
 # Event kinds ``notify.events`` selects by default: the ones a person away
 # from the terminal would act on. ``poll``, ``sleep`` and ``no-switch`` fire
 # every tick and are never sent unless named.
-NOTIFY_DEFAULT_EVENTS = "switch,account-quarantined,all-exhausted,error"
+NOTIFY_DEFAULT_EVENTS = "switch,account-quarantined,account-exhausted,all-exhausted,switch-blocked,agy-recovery-required,error,spend-active,spend-increase,codex-credits-spent,codex-credit-override"
 
 
 @dataclass(frozen=True)
@@ -264,6 +279,16 @@ class NotifySettings:
 
     command: str | None = None
     events: str = NOTIFY_DEFAULT_EVENTS
+    spend_step_usd: float = 5.0
+
+
+@dataclass(frozen=True)
+class GuardSettings:
+    """Loopback extra-usage guard proxy settings (``guard`` section); see ``guard.py``."""
+
+    port: int = 8318
+    block_extra_usage: bool = True
+    block_threshold: float = 98.0
 
 
 TITLE_PCT_CHOICES: tuple[str, ...] = ("off", "5h", "7d", "both")
@@ -299,6 +324,7 @@ _SECTION_DEFAULT_SOURCES = {
     "updates": UpdateSettings,
     "usage": UsageSettings,
     "notify": NotifySettings,
+    "guard": GuardSettings,
     "menubar": MenuBarConfig,
     "telemetry": TelemetrySettings,
     "history": HistorySettings,
@@ -445,6 +471,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
             help="Also switch the shared Antigravity login from ccswap auto (Gemini quota)",
         ),
         SettingSpec(
+            "autoswitch", "codex", "codex_auto", "bool",
+            help="Also run Codex auto-switching and credit-spend alerts from ccswap auto",
+        ),
+        SettingSpec(
             "autoswitch", "antigravityWarmup", "antigravity_warmup", "bool",
             help="Start idle Antigravity Gemini 5h windows with a one-line prompt (uses quota)",
         ),
@@ -457,6 +487,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
             help="Account with extra-usage credits to use once every account is spent (number or email)",
         ),
         SettingSpec(
+            "autoswitch", "creditFallbackAllowUnlimited", "credit_fallback_allow_unlimited", "bool",
+            help="Allow creditFallback to park on an account with unlimited (uncapped) extra-usage spend",
+        ),
+        SettingSpec(
             "ui", "theme", "theme", "choice", choices=("dark", "light", "auto"),
             help="Color theme; auto follows the terminal background",
         ),
@@ -467,6 +501,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "ui", "quotaLabels", "quota_labels", "choice", choices=tuple(QuotaLabels),
             help="Words to show after quota percentages: used, left, both, or none",
+        ),
+        SettingSpec(
+            "ui", "usageBars", "usage_bars", "bool",
+            help="Draw a coloured usage bar per window in list/status on a colour terminal",
         ),
         SettingSpec(
             "ui", "orgTag", "org_tag", "choice", choices=("auto", "on", "off"),
@@ -490,7 +528,8 @@ SETTING_SPECS: dict[str, SettingSpec] = {
             choices=("auto", "file"),
             help=(
                 "macOS: file never touches the Keychain (for headless/SSH-only "
-                "machines); auto detects it"
+                "machines); auto detects it. A running `ccswap guard` reads it "
+                "once at start, so restart the guard after a change"
             ),
         ),
         SettingSpec(
@@ -510,12 +549,40 @@ SETTING_SPECS: dict[str, SettingSpec] = {
             help="A bare ccswap run in an unmapped directory picks the account with the fewest live sessions and room left",
         ),
         SettingSpec(
+            "run", "failClosed", "fail_closed", "bool",
+            help="Exit 3 instead of launching the exhausted default login when ccswap run auto-pick finds no account with room",
+        ),
+        SettingSpec(
+            "run", "reservePercent5h", "reserve_percent_5h", "float", 0.0, 50.0,
+            help="Percentage headroom reserved per live session on 5h-bound windows during ccswap run auto-pick",
+        ),
+        SettingSpec(
+            "run", "reservePercent7d", "reserve_percent_7d", "float", 0.0, 50.0,
+            help="Percentage headroom reserved per live session on 7d-bound windows during ccswap run auto-pick",
+        ),
+        SettingSpec(
             "notify", "command", "command", "string",
             help="Shell command run on auto-switch events (event JSON on stdin; CCSWAP_TITLE, CCSWAP_MESSAGE in env)",
         ),
         SettingSpec(
             "notify", "events", "events", "string",
             help="Comma-separated auto-switch event kinds that run notify.command",
+        ),
+        SettingSpec(
+            "notify", "spendStepUsd", "spend_step_usd", "float", 0.01, 10000.0,
+            help="Spend increase per account, in the account's billing currency, that triggers a spend-increase notification",
+        ),
+        SettingSpec(
+            "guard", "port", "port", "int", 1024, 65535,
+            help="Loopback port for `ccswap guard serve` (ANTHROPIC_BASE_URL proxy)",
+        ),
+        SettingSpec(
+            "guard", "blockExtraUsage", "block_extra_usage", "bool",
+            help="Block POST /v1/messages locally with HTTP 429 once paid extra usage or threshold is reached",
+        ),
+        SettingSpec(
+            "guard", "blockThreshold", "block_threshold", "float", 50.0, 100.0,
+            help="Utilization percentage at which `ccswap guard` trips and blocks further message requests",
         ),
         SettingSpec(
             "updates", "check", "check", "bool",
@@ -583,6 +650,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
             help="Also show per-model limits (e.g. Fable) in the menu bar title",
         ),
         SettingSpec(
+            "claude", "disableAccountDialog", "disable_account_dialog", "bool",
+            help="Open Claude Code sessions continue after a switch without asking (sets CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG in Claude Code's settings.json)",
+        ),
+        SettingSpec(
             "menubar", "refreshInterval", "refresh_interval", "int", 15, 3600,
             help="Seconds between menu bar usage refreshes",
         ),
@@ -600,6 +671,7 @@ SETTING_SPECS: dict[str, SettingSpec] = {
 # Setting these runs an install/uninstall instead of writing settings.json;
 # their value is whatever Claude Code currently has.
 ACTION_KEYS = frozenset({"claude.statusline", "claude.mod"})
+DISABLE_ACCOUNT_DIALOG_KEY = "claude.disableAccountDialog"
 
 _AUTOSWITCH_KEYS: dict[str, str] = {
     spec.field: spec.json_key
@@ -958,7 +1030,14 @@ def _clamped(settings: AutoSwitchSettings) -> AutoSwitchSettings:
             else:
                 kwargs[spec.field] = (
                     value is True
-                    if spec.field in ("warmup_five_hour", "codex_warmup", "antigravity", "antigravity_warmup")
+                    if spec.field in (
+                        "warmup_five_hour",
+                        "codex_warmup",
+                        "antigravity",
+                        "codex_auto",
+                        "antigravity_warmup",
+                        "credit_fallback_allow_unlimited",
+                    )
                     else bool(value)
                 )
         elif spec.kind == "string":
@@ -1129,6 +1208,13 @@ def load_ui_settings(backup_root: Path) -> UiSettings:
             star_prompt, default.star_prompt,
         )
         star_prompt = default.star_prompt
+    usage_bars = section.get("usageBars", default.usage_bars)
+    if not isinstance(usage_bars, bool):
+        _logger.warning(
+            "settings.json: ui.usageBars %r is not true or false; using %r",
+            usage_bars, default.usage_bars,
+        )
+        usage_bars = default.usage_bars
     org_tag = section.get("orgTag", default.org_tag)
     if org_tag not in SETTING_SPECS["ui.orgTag"].choices:
         _logger.warning(
@@ -1146,7 +1232,7 @@ def load_ui_settings(backup_root: Path) -> UiSettings:
         quota_labels = default.quota_labels
     return UiSettings(
         theme=theme, view=view, mask=mask, star_prompt=star_prompt,
-        org_tag=org_tag, quota_display=QuotaDirection(quota_display), quota_labels=QuotaLabels(quota_labels),
+        org_tag=org_tag, usage_bars=usage_bars, quota_display=QuotaDirection(quota_display), quota_labels=QuotaLabels(quota_labels),
     )
 
 
@@ -1264,14 +1350,38 @@ def load_credential_settings(backup_root: Path) -> CredentialSettings:
     return CredentialSettings(backend=backend)
 
 
+def load_claude_settings(backup_root: Path) -> ClaudeIntegrationSettings:
+    """Load the stored part of the claude section; a non-bool value → default."""
+    section = _read_raw(settings_path(backup_root)).get("claude")
+    value = section.get("disableAccountDialog") if isinstance(section, dict) else None
+    return ClaudeIntegrationSettings(
+        disable_account_dialog=value if isinstance(value, bool) else False
+    )
+
+
 def load_run_settings(backup_root: Path) -> RunSettings:
     """Load the run section; missing/corrupt file or non-bool value → default."""
     chosen = explicit_share_history(backup_root)
     section = _read_raw(settings_path(backup_root)).get("run")
+    default = RunSettings()
     pick = section.get("autoPick") if isinstance(section, dict) else None
+    fail_closed = section.get("failClosed") if isinstance(section, dict) else None
+    res_5h = section.get("reservePercent5h") if isinstance(section, dict) else None
+    res_7d = section.get("reservePercent7d") if isinstance(section, dict) else None
     return RunSettings(
-        share_history=RunSettings().share_history if chosen is None else chosen,
-        auto_pick=pick if isinstance(pick, bool) else RunSettings().auto_pick,
+        share_history=default.share_history if chosen is None else chosen,
+        auto_pick=pick if isinstance(pick, bool) else default.auto_pick,
+        fail_closed=fail_closed if isinstance(fail_closed, bool) else default.fail_closed,
+        reserve_percent_5h=(
+            float(res_5h)
+            if isinstance(res_5h, (int, float)) and not isinstance(res_5h, bool) and 0.0 <= float(res_5h) <= 50.0
+            else default.reserve_percent_5h
+        ),
+        reserve_percent_7d=(
+            float(res_7d)
+            if isinstance(res_7d, (int, float)) and not isinstance(res_7d, bool) and 0.0 <= float(res_7d) <= 50.0
+            else default.reserve_percent_7d
+        ),
     )
 
 
@@ -1377,7 +1487,53 @@ def load_notify_settings(backup_root: Path) -> NotifySettings:
                 "settings.json: notify.%s must be a non-empty string, got %r; using %r",
                 key, value, getattr(default, field_name),
             )
+    step = section.get("spendStepUsd")
+    if step is not None:
+        if isinstance(step, (int, float)) and not isinstance(step, bool) and 0.01 <= float(step) <= 10000.0:
+            values["spend_step_usd"] = float(step)
+        else:
+            _logger.warning(
+                "settings.json: notify.spendStepUsd must be a number in [0.01, 10000], got %r; using %r",
+                step, default.spend_step_usd,
+            )
     return NotifySettings(**values)
+
+
+def load_guard_settings(backup_root: Path) -> GuardSettings:
+    """Read the ``guard`` section of ``settings.json``."""
+    section = _read_raw(settings_path(backup_root)).get("guard")
+    default = GuardSettings()
+    if not isinstance(section, dict):
+        return default
+    values: dict[str, object] = {}
+    port = section.get("port")
+    if port is not None:
+        if isinstance(port, int) and not isinstance(port, bool) and 1024 <= port <= 65535:
+            values["port"] = port
+        else:
+            _logger.warning(
+                "settings.json: guard.port must be an integer in [1024, 65535], got %r; using %r",
+                port, default.port,
+            )
+    block = section.get("blockExtraUsage")
+    if block is not None:
+        if isinstance(block, bool):
+            values["block_extra_usage"] = block
+        else:
+            _logger.warning(
+                "settings.json: guard.blockExtraUsage must be true or false, got %r; using %r",
+                block, default.block_extra_usage,
+            )
+    threshold = section.get("blockThreshold")
+    if threshold is not None:
+        if isinstance(threshold, (int, float)) and not isinstance(threshold, bool) and 50.0 <= float(threshold) <= 100.0:
+            values["block_threshold"] = float(threshold)
+        else:
+            _logger.warning(
+                "settings.json: guard.blockThreshold must be a number in [50, 100], got %r; using %r",
+                threshold, default.block_threshold,
+            )
+    return GuardSettings(**values)
 
 
 def save_settings(backup_root: Path, settings: AutoSwitchSettings) -> None:
@@ -1541,8 +1697,32 @@ def set_setting(backup_root: Path, dotted_key: str, raw_value: str):
             section = {}
         section[spec.json_key] = value
         raw[spec.section] = section
+        before = _snapshot(path)
         atomic_write_json(path, raw)
+        if dotted_key == DISABLE_ACCOUNT_DIALOG_KEY:
+            _mirror_account_dialog(path, before, value)
     return value
+
+
+def _snapshot(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def _mirror_account_dialog(path: Path, before: str | None, value: bool) -> None:
+    """Carry the choice into Claude Code's settings; undo our own write if that fails."""
+    from ccswap.claude_integration import apply_disable_account_dialog
+
+    try:
+        apply_disable_account_dialog(value)
+    except (ConfigError, OSError):
+        if before is None:
+            path.unlink(missing_ok=True)
+        else:
+            atomic_write_text(path, before, mode=0o600)
+        raise
 
 
 def unset_setting(backup_root: Path, dotted_key: str) -> bool:
@@ -1555,12 +1735,17 @@ def unset_setting(backup_root: Path, dotted_key: str) -> bool:
         if not isinstance(section, dict) or spec.json_key not in section:
             return False
         raw["schemaVersion"] = raw.get("schemaVersion", SETTINGS_SCHEMA_VERSION)
+        was = section[spec.json_key]
         del section[spec.json_key]
         # An empty menubar section stays: its absence means "import the old
         # menubar_settings.json", which would bring back values just cleared.
         if not section and spec.section != "menubar":
             del raw[spec.section]
+        before = _snapshot(path)
         atomic_write_json(path, raw)
+        # Only a stored "true" is ours to take back out of Claude Code's file.
+        if dotted_key == DISABLE_ACCOUNT_DIALOG_KEY and was is True:
+            _mirror_account_dialog(path, before, False)
     return True
 
 
@@ -1583,12 +1768,14 @@ def effective_settings(
         "autoswitch": load_settings(backup_root),
         "ui": load_ui_settings(backup_root),
         "credentials": load_credential_settings(backup_root),
+        "claude": load_claude_settings(backup_root),
         "run": load_run_settings(backup_root),
         "updates": load_update_settings(backup_root),
         "usage": load_usage_settings(backup_root),
         "menubar": load_menubar_settings(backup_root),
         "telemetry": load_telemetry_settings(backup_root),
         "notify": load_notify_settings(backup_root),
+        "guard": load_guard_settings(backup_root),
         "history": load_history_settings(backup_root),
     }
     rows = []
@@ -1620,6 +1807,7 @@ def merged_with_cli(settings: AutoSwitchSettings, args) -> AutoSwitchSettings:
         ("threshold_7d", "threshold_7d"),
         ("model_thresholds", "model_thresholds"),
         ("antigravity", "antigravity"),
+        ("codex", "codex_auto"),
     ):
         value = getattr(args, attr, None)
         if value is not None:

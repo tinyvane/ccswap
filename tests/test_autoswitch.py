@@ -163,8 +163,12 @@ class EngineHarness:
         self.switcher._write_json(self.switcher.sequence_file, data)
 
     def make_live(self, email: str, num: int) -> None:
+        # Per-account tokens: the live login decides the active slot, and one
+        # shared token would read as whichever slot last stored it.
         (self.temp_home / ".claude" / ".credentials.json").write_text(json.dumps({
-            "claudeAiOauth": {"accessToken": "sk-live", "refreshToken": "rt-live"},
+            "claudeAiOauth": {
+                "accessToken": f"sk-live-{num}", "refreshToken": f"rt-live-{num}",
+            },
         }))
         (self.temp_home / ".claude.json").write_text(json.dumps({
             "oauthAccount": {"emailAddress": email, "accountUuid": f"uuid-{num}"},
@@ -3518,7 +3522,7 @@ class TestTokenIdentity:
             "expiresAt": 99_999_999_999_000,
         }})
 
-        def refresh(creds):
+        def refresh(creds, **_kw):
             data = json.loads(creds)["claudeAiOauth"]
             if data["refreshToken"] == "rt-2":
                 return oauth.RefreshOutcome(
@@ -3566,7 +3570,7 @@ class TestTokenIdentity:
             }}),
         )
 
-        def refresh(creds):
+        def refresh(creds, **_kw):
             data = json.loads(creds)["claudeAiOauth"]
             if data["refreshToken"] == "rt-2-dead":
                 return oauth.RefreshOutcome(None, "invalid_grant")
@@ -9276,3 +9280,303 @@ class TestCreditFallback:
         }) is TickOutcome.BLOCKED
         assert "all-exhausted" in h.kinds()
         assert h.active_number() == 1
+
+    def test_unlimited_spend_does_not_park_without_opt_in(self, h):
+        from ccswap.autoswitch import _spend_has_room
+
+        unlimited = {
+            "five_hour": {"pct": 100.0},
+            "seven_day": {"pct": 0.0},
+            "spend": {"used": 4.0, "limit": None, "pct": None, "currency": "USD", "unlimited": True},
+        }
+        unlimited_capped = {
+            "five_hour": {"pct": 100.0},
+            "seven_day": {"pct": 0.0},
+            "spend": {
+                "used": 4.0, "limit": None, "pct": None,
+                "currency": "USD", "unlimited": True, "limit_reached": True,
+            },
+        }
+        assert _spend_has_room(unlimited) is False
+        assert _spend_has_room(unlimited, allow_unlimited=True) is True
+        assert _spend_has_room(unlimited_capped, allow_unlimited=True) is False
+
+        assert h.tick_with_usage({
+            "1": self._usage(100), "2": self._usage(100), "3": unlimited,
+        }) is TickOutcome.BLOCKED
+        assert "all-exhausted" in h.kinds()
+        assert h.active_number() == 1
+
+    def test_unlimited_spend_parks_only_when_opted_in(self, h):
+        h.settings = replace(h.settings, credit_fallback_allow_unlimited=True)
+        h.engine = h._make_engine()
+        unlimited = {
+            "five_hour": {"pct": 100.0},
+            "seven_day": {"pct": 0.0},
+            "spend": {"used": 4.0, "limit": None, "pct": None, "currency": "USD", "unlimited": True},
+        }
+        assert h.tick_with_usage({
+            "1": self._usage(100), "2": self._usage(100), "3": unlimited,
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+        assert self._switches(h) == ["credit-fallback"]
+        assert h.state()["creditFallbackParked"] == "3"
+
+        # Turning the opt-in back off ends the park on the next tick.
+        h.settings = replace(h.settings, credit_fallback_allow_unlimited=False)
+        h.engine = h._make_engine()
+        assert h.tick_with_usage({
+            "1": self._usage(100), "2": self._usage(85), "3": unlimited,
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+        assert "creditFallbackParked" not in h.state()
+
+
+class TestSpendAlerts:
+    def test_emits_spend_active_then_step_increases(self, temp_home):
+        from ccswap.autoswitch import SpendActiveEvent, SpendAlertEvent, SpendIncreaseEvent
+        from ccswap.settings import set_setting
+
+        h = EngineHarness(temp_home)
+        set_setting(h.switcher.backup_dir, "notify.spendStepUsd", "5")
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 1)
+
+        def u(used: float) -> dict:
+            return {
+                "five_hour": {"pct": 50.0},
+                "seven_day": {"pct": 50.0},
+                "spend": {"used": used, "limit": None, "pct": None, "currency": "USD", "unlimited": True},
+            }
+
+        # Baseline: 0 -> no alert
+        h.tick_with_usage({"1": u(0.0), "2": _usage(10.0)})
+        assert not [e for e in h.events if isinstance(e, SpendAlertEvent)]
+
+        # 0 -> 2.50 -> spend-active
+        h.tick_with_usage({"1": u(2.50), "2": _usage(10.0)})
+        spend_events = [e for e in h.events if isinstance(e, SpendAlertEvent)]
+        assert len(spend_events) == 1
+        assert spend_events[-1].kind == "spend-active"
+        assert spend_events[-1].used == 2.50
+
+        # 2.50 -> 4.00 (< $5 step) -> silent
+        h.tick_with_usage({"1": u(4.00), "2": _usage(10.0)})
+        assert len([e for e in h.events if isinstance(e, SpendAlertEvent)]) == 1
+
+        # 4.00 -> 8.00 (>= $5 above 2.50 baseline) -> spend-increase
+        h.tick_with_usage({"1": u(8.00), "2": _usage(10.0)})
+        spend_events = [e for e in h.events if isinstance(e, SpendAlertEvent)]
+        assert len(spend_events) == 2
+        assert spend_events[-1].kind == "spend-increase"
+        assert spend_events[-1].used == 8.00
+        assert spend_events[-1].unlimited is True
+
+    def test_persists_baseline_across_once_invocations_and_dedupes_engines(self, temp_home):
+        from ccswap.autoswitch import SpendActiveEvent, SpendAlertEvent, SpendIncreaseEvent
+        from ccswap.settings import set_setting
+        from ccswap.usage_store import UsageEntry
+
+        h = EngineHarness(temp_home)
+        set_setting(h.switcher.backup_dir, "notify.spendStepUsd", "5")
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 1)
+
+        def u(used: float) -> dict:
+            return {
+                "five_hour": {"pct": 50.0},
+                "seven_day": {"pct": 50.0},
+                "spend": {"used": used, "limit": None, "pct": None, "currency": "USD", "unlimited": True},
+            }
+
+        # Tick 1 (like first `auto --once`): records baseline $0.00 to disk.
+        h.engine = h._make_engine()
+        h.tick_with_usage({"1": u(0.0), "2": _usage(10.0)})
+        assert not [e for e in h.events if isinstance(e, SpendAlertEvent)]
+        assert h.state()["spendBaseline"]["a@example.com:"]["used"] == 0.0
+
+        # Tick 2 (fresh engine, like second `auto --once`): fires spend-active.
+        h.engine = h._make_engine()
+        h.tick_with_usage({"1": u(2.50), "2": _usage(10.0)})
+        spend_events = [e for e in h.events if isinstance(e, SpendAlertEvent)]
+        assert len(spend_events) == 1
+        assert spend_events[0].kind == "spend-active"
+
+        # Second engine (e.g. menu bar alongside daemon) seeing the same reading
+        # must NOT emit a duplicate spend-active alert.
+        second_events: list = []
+        second = AutoSwitchEngine(
+            h.switcher,
+            h.settings,
+            on_event=second_events.append,
+            state_path=h.engine.state_path,
+            clock=h.clock,
+        )
+        second._check_spend_alerts(
+            {"1": u(2.50)},
+            entries={"1": UsageEntry(last_good=u(2.50), fetched_at=h.clock.now)},
+        )
+        assert not [e for e in second_events if isinstance(e, SpendAlertEvent)]
+
+        # Fresh engine ticks to $8.00 (fetchedAt=now+200): fires spend-increase once.
+        first_events: list = []
+        first = AutoSwitchEngine(
+            h.switcher,
+            h.settings,
+            on_event=first_events.append,
+            state_path=h.engine.state_path,
+            clock=h.clock,
+        )
+        first._check_spend_alerts(
+            {"1": u(8.00)},
+            entries={"1": UsageEntry(last_good=u(8.00), fetched_at=h.clock.now + 200)},
+        )
+        assert [e.kind for e in first_events if isinstance(e, SpendAlertEvent)] == ["spend-increase"]
+
+        # Menu bar ticking right after with an older cached reading ($2.50 at now+150)
+        # must neither emit nor rewind the baseline to trigger a repeat at $8.00.
+        second._check_spend_alerts(
+            {"1": u(2.50)},
+            entries={"1": UsageEntry(last_good=u(2.50), fetched_at=h.clock.now + 150)},
+        )
+        second._check_spend_alerts(
+            {"1": u(8.00)},
+            entries={"1": UsageEntry(last_good=u(8.00), fetched_at=h.clock.now + 200)},
+        )
+        assert not [e for e in second_events if isinstance(e, SpendAlertEvent)]
+
+
+def test_spend_alert_ignores_a_pre_reset_reading_older_than_the_baseline(temp_home):
+    """After a billing reset one engine stores $0; another engine's older cached
+    $40 reading must not be compared against it and fake a spend-active."""
+    from ccswap.autoswitch import SpendAlertEvent
+    from ccswap.usage_store import UsageEntry
+
+    h = EngineHarness(temp_home)
+    h.seed(1, "a@example.com")
+    spend = lambda used: {"spend": {"used": used, "limit": 100.0, "pct": used, "currency": "USD"}}
+    events: list = []
+    engine = AutoSwitchEngine(
+        h.switcher, h.settings, on_event=events.append, state_path=h.engine.state_path, clock=h.clock
+    )
+    engine._check_spend_alerts({"1": spend(0.0)}, entries={"1": UsageEntry(last_good=spend(0.0), fetched_at=300.0)})
+    engine._check_spend_alerts({"1": spend(40.0)}, entries={"1": UsageEntry(last_good=spend(40.0), fetched_at=100.0)})
+    assert not [e for e in events if isinstance(e, SpendAlertEvent)]
+
+
+class TestSwitchBlockedAlert:
+    """Over its line with nowhere to go, the active account raises an alert."""
+
+    def _two(self, temp_home: Path, **kw) -> EngineHarness:
+        h = EngineHarness(temp_home, **kw)
+        h.seed(1, "one@example.com")
+        h.seed(2, "two@example.com")
+        h.make_live("two@example.com", 2)
+        return h
+
+    def _notify(self, h: EngineHarness, events: str | None = None) -> list:
+        from ccswap.settings import set_setting
+
+        set_setting(h.switcher.backup_dir, "notify.command", "true")
+        if events is not None:
+            set_setting(h.switcher.backup_dir, "notify.events", events)
+        h.engine = h._make_engine()
+        sent: list = []
+        h.engine._notifier._runner = lambda cmd, payload, env: sent.append(
+            env["CCSWAP_EVENT"]
+        ) or 0
+        h.engine._notifier._background = False
+        h.engine._notifier._clock = h.clock
+        return sent
+
+    def _blocked(self, h: EngineHarness) -> list:
+        return [e for e in h.events if e.kind == "switch-blocked"]
+
+    def _live_session_on_one(self, h: EngineHarness):
+        return patch.object(
+            h.switcher,
+            "live_session_pids_for",
+            side_effect=lambda num, email: [4242] if num == "1" else [],
+        )
+
+    def test_live_session_peer_names_account_usage_and_cause(self, temp_home):
+        h = self._two(temp_home)
+        with self._live_session_on_one(h):
+            outcome = h.tick_with_usage({"1": _usage(10), "2": _usage(98)})
+        assert outcome is TickOutcome.BLOCKED
+        [event] = self._blocked(h)
+        message = event.human()
+        assert "Account-2" in message
+        assert "98%" in message
+        assert "in use by a live session" in message
+
+    def test_same_condition_within_the_hour_notifies_once(self, temp_home):
+        h = self._two(temp_home)
+        sent = self._notify(h)
+        with self._live_session_on_one(h):
+            h.tick_with_usage({"1": _usage(10), "2": _usage(98)})
+            h.clock.advance(59 * 60)
+            h.tick_with_usage({"1": _usage(10), "2": _usage(98)})
+        assert len(self._blocked(h)) == 2
+        assert sent.count("switch-blocked") == 1
+
+    def test_below_threshold_with_no_viable_target_stays_silent(self, temp_home):
+        # consume-first looks for a target below the threshold; the only
+        # sooner-resetting peer is held by a live session.
+        h = self._two(temp_home, strategy="consume-first")
+        with self._live_session_on_one(h):
+            outcome = h.tick_with_usage({
+                "1": _usage7(10, 10, _R_SOON),
+                "2": _usage7(85, 40, _R_LATER),
+            })
+        assert outcome is TickOutcome.BLOCKED
+        reasons = [e.reason for e in h.events if isinstance(e, NoSwitchEvent)]
+        assert reasons == ["no-viable-target"]
+        assert self._blocked(h) == []
+
+    def test_peer_with_unreadable_usage_alerts(self, temp_home):
+        h = self._two(temp_home)
+        h.tick_with_usage({"1": None, "2": _usage(98)})
+        [event] = self._blocked(h)
+        assert event.reason == "no-comparison"
+        assert event.candidates == ["#1 usage-unknown"]
+
+    def test_peer_failing_hysteresis_alerts(self, temp_home):
+        h = self._two(temp_home)
+        h.tick_with_usage({"1": _usage(88), "2": _usage(95)})
+        [event] = self._blocked(h)
+        assert event.reason == "no-qualifying-candidate"
+
+    def test_every_peer_quarantined_alerts(self, temp_home):
+        h = self._two(temp_home)
+        h.engine._quarantine("1", "one@example.com", "invalid_grant")
+        h.tick_with_usage({"1": _usage(10), "2": _usage(95)})
+        [event] = self._blocked(h)
+        assert event.reason == "no-candidates"
+
+    def test_per_gate_override_trips_the_alert(self, temp_home):
+        # 5h at 85% is under the shared 90% line but over its own 80% gate.
+        h = self._two(temp_home, threshold_5h=80.0)
+        with self._live_session_on_one(h):
+            outcome = h.tick_with_usage({"1": _windows(10, 10), "2": _windows(85, 10)})
+        assert outcome is TickOutcome.BLOCKED
+        [event] = self._blocked(h)
+        assert event.reason == "no-viable-target"
+
+    def test_systemic_freshen_failure_reports_error_only(self, temp_home):
+        h = self._two(temp_home)
+        with patch.object(h.engine, "_freshen_target", return_value="store-unmirrored"):
+            outcome = h.tick_with_usage({"1": _usage(10), "2": _usage(98)})
+        assert outcome is TickOutcome.ERROR
+        assert "error" in h.kinds()
+        assert self._blocked(h) == []
+
+    def test_unselected_kind_is_emitted_but_not_sent(self, temp_home):
+        h = self._two(temp_home)
+        sent = self._notify(h, events="switch,error")
+        with self._live_session_on_one(h):
+            h.tick_with_usage({"1": _usage(10), "2": _usage(98)})
+        assert len(self._blocked(h)) == 1
+        assert sent == []

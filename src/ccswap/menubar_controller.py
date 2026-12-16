@@ -27,8 +27,8 @@ Payload (``build_payload``), pushed to the popover page as JSON::
 
 ``section.accounts[]`` rows: number, email, alias, active, disabled,
 **json_output.usage_row_fields(...) (so ``windows`` and ``windowsSource``),
-plus ``note`` (menubar.menu_note of the sentinel), ``plan`` (short plan name or null) and ``loginNote``
-(oauth.format_login_expiry). Built from the controller's snapshots, never
+plus ``note`` (menubar.menu_note of the sentinel), ``plan`` (short plan name or null), ``loginNote``
+(oauth.format_login_expiry) and ``usePlan`` (``list --json``'s, plus ``why``; null without one). Built from the controller's snapshots, never
 from ``list_payload()`` (which fetches).
 """
 
@@ -42,10 +42,11 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from ccswap import launch_agent, oauth, subscription
+from ccswap import launch_agent, notify, oauth, subscription
 from ccswap.exceptions import ClaudeSwitchError, CredentialReadError, LockError
 from ccswap.json_output import provider_entry, usage_row_fields
 from ccswap.menubar import (
@@ -80,6 +81,8 @@ UPDATE_CHECK_S = 6 * 3600  # update_check caches PyPI for a day; this only rerea
 STYLE_LATER = ("A refresh or switch is still running, so the menu bar didn't restart. "
                "The new style applies the next time it starts.")
 STYLE_CHOICES = ("popover", "classic")
+RELAUNCH_ENV = "CCSWAP_MENUBAR_RELAUNCH"  # tells the new process to wait for the old one's lock
+RELAUNCH_EXIT = 75  # non-zero, so launchd's KeepAlive {SuccessfulExit: false} starts the job again
 REFRESH_MIN_S, REFRESH_MAX_S = 15, 3600  # same bounds as settings menubar.refreshInterval
 # Settings flag that turns a provider's hosted engine on (names kept for back-compat).
 AUTO_FIELDS = {"claude": "auto_switch_enabled", "codex": "codex_auto_switch_enabled"}
@@ -126,6 +129,29 @@ def _spawn(fn, *args) -> threading.Thread:
     thread = threading.Thread(target=fn, args=args, daemon=True)
     thread.start()
     return thread
+
+
+def relaunch(python: str, args: list[str]) -> None:
+    """Replace this menu bar with a new process; never returns.
+
+    Not ``os.execv``: once AppKit is up, MenuBarAgent (macOS 26+) keeps the
+    old image's record for the pid and cancels every connection from the
+    re-exec'd one, so the new menu bar runs with no status item.
+    """
+    from ccswap.launch_agent import LABEL
+
+    logging.shutdown()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    if os.environ.get("XPC_SERVICE_NAME") == LABEL:
+        os._exit(RELAUNCH_EXIT)  # launchd starts the job again, still tracking it
+    subprocess.Popen(
+        [python, "-m", "ccswap", *args],
+        env={**os.environ, RELAUNCH_ENV: "1"},
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    os._exit(0)
 
 
 @dataclass
@@ -264,9 +290,9 @@ class MenuBarController:
                 self._start_engine(pid)
 
     def stop(self, wait: float = 0) -> bool:
-        """Stop every engine (quit, or before a style re-exec).
+        """Stop every engine (quit, or before a relaunch).
 
-        ``wait`` seconds bounds how long to join the engine threads; a re-exec
+        ``wait`` seconds bounds how long to join the engine threads; a relaunch
         passes one so a switch in progress finishes before the process is replaced.
         """
         threads = [t for t in self._engine_threads.values() if t is not None]
@@ -282,7 +308,7 @@ class MenuBarController:
             self._workers = [t for t in self._workers if t.is_alive()] + [thread]
 
     def quiesce(self, wait: float = 60) -> bool:
-        """Before a re-exec: True once no thread can still be writing
+        """Before a relaunch: True once no thread can still be writing
         credentials. Refresh and integration workers go first, for up to
         ``wait`` seconds (one may be between spending a refresh token and
         saving its replacement). If one is still running, False, with the
@@ -299,8 +325,8 @@ class MenuBarController:
         self.stop()
         for thread in threads:
             thread.join()
-        # The execv that follows keeps the pid, so the restart marker still
-        # names it; ignored, SIGUSR1 can't kill the new image before its handler.
+        # The restart marker still names this pid until relaunch() exits;
+        # ignored, a late SIGUSR1 can't kill it with the engines stopped.
         if hasattr(signal, "SIGUSR1"):  # not on Windows
             signal.signal(signal.SIGUSR1, signal.SIG_IGN)
         return True
@@ -596,6 +622,8 @@ class MenuBarController:
                 self.notify(APP, "Quota about to go unused", ev.human(self.quota_display))
             elif kind == "config-warning":
                 self.notify(APP, "Configuration warning", ev.human())
+            elif kind in ("spend-active", "spend-increase"):
+                self.notify(APP, notify.event_title(kind, pid), ev.human())
             elif kind == "error":
                 # A failed tick; the engine retries itself, so say it once per
                 # distinct message, then stay quiet for a while.
@@ -662,7 +690,8 @@ class MenuBarController:
 
         self.updating, self._update_dirty = True, True
         try:
-            version, message = upgrade_quietly(__version__)
+            classic = self.settings.style == "classic" or "--classic" in sys.argv
+            version, message = upgrade_quietly(__version__, classic=classic)
         finally:
             self.updating, self._update_dirty = False, True
         if version is None:
@@ -696,7 +725,10 @@ class MenuBarController:
             # The install's interpreter, not the wrapper app's copy: the new
             # start rebuilds the app from the upgraded install and re-execs.
             python = install_python()
-            os.execv(python, [python, "-m", "ccswap", "menubar"])
+            args = ["menubar"]
+            if "--classic" in sys.argv:
+                args.append("--classic")
+            relaunch(python, args)
         self.alert(APP, f"Updated to {version}. Quit and reopen the menu bar to use it.")
 
     # ---- actions (main thread, or the popover's action thread) ----------------
@@ -781,6 +813,15 @@ class MenuBarController:
         self.last_note = None
         sw = self._usable(provider_id)
         if sw is None:
+            return False
+        spec = self.providers[provider_id]
+        if spec.capabilities.interactive_add:
+            # The sign-in needs a terminal, which a menu bar does not have.
+            self.alert(
+                APP,
+                f"{spec.label} accounts are added with an interactive sign-in. "
+                f"Run 'ccswap {provider_id} login' in a terminal.",
+            )
             return False
         before = self._accounts_now(sw)
         if not self._guard(sw.add_account):
@@ -1007,6 +1048,20 @@ def _plan(acc, provider_label: str) -> str | None:
     return None
 
 
+def _use_plan_row(plan) -> dict | None:
+    """``list --json``'s ``usePlan`` (plus ``why``), or None for no or malformed plan."""
+    if not isinstance(plan, dict) or not plan.get("state"):
+        return None
+    until, unused = plan.get("until"), plan.get("unused_pct")
+    return {
+        "state": plan["state"],
+        "until": datetime.fromtimestamp(until, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        if isinstance(until, (int, float)) else None,
+        "unusedPct": round(unused, 1) if isinstance(unused, (int, float)) else None,
+        "why": plan.get("why"),
+    }
+
+
 def _account_row(acc, now: float, provider_label: str = "") -> dict:
     entry = acc.usage
     quarantined = entry.sentinel == USAGE_RELOGIN_REQUIRED
@@ -1028,6 +1083,7 @@ def _account_row(acc, now: float, provider_label: str = "") -> dict:
                  else entry.recovery.menu_note if entry.recovery else None),
         "loginNote": oauth.format_login_expiry(acc.login_expires_at, quarantined, now),
         "plan": _plan(acc, provider_label),
+        "usePlan": _use_plan_row(acc.use_plan),
     }
 
 

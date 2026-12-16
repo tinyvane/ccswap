@@ -31,6 +31,7 @@
 
 - Keeps several Claude Code and Codex CLI logins side by side and switches the active one with `ccswap switch 2` or `ccswap codex switch 2`.
 - Shows every account's 5-hour, 7-day and Codex weekly usage with reset times in `ccswap list`. A `last read 2h ago (http-429)` line above an account's numbers means its latest check failed, and a row reading `?   reset <time>` (a bare `?` in the menu bar) is a window that has reset since the numbers were read.
+- On a colour terminal `ccswap list` and `ccswap status` draw a severity-coloured usage bar per window; `ccswap config set ui.usageBars off` turns them off (piped output, `--json` and `NO_COLOR` never get bars).
 - `ccswap auto` switches to the account with the most quota left once the active one crosses 90%, before the rate limit hits.
 - `ccswap run 2` starts Claude Code as account 2 in one terminal only, so two accounts work in parallel.
 - A full-screen dashboard (`ccswap`) on macOS, Linux and Windows, and optional macOS menu bar, Windows tray and Linux status bar apps.
@@ -46,8 +47,11 @@ uv tool install ccswap     # or: pipx install ccswap
 ccswap add
 # Log in with the next account, then:
 ccswap add
+# Or add an account without leaving the current login (paste the code back):
+ccswap login
 
 ccswap list       # every account's usage and reset times
+ccswap list --usable-first  # usable accounts first, then those at a limit by when they free up
 ccswap switch 2   # or: ccswap switch --strategy best
 ccswap auto       # or let it switch for you before a limit is hit
 ```
@@ -56,17 +60,19 @@ Codex accounts work the same way: run `codex login`, then `ccswap codex add`.
 
 For personal Google Antigravity accounts, sign in with `agy`, then run `ccswap agy add`. Use `ccswap agy usage` for every quota group and `ccswap agy switch 2` to change the shared login. Set `ccswap config set autoswitch.antigravity true` and `ccswap auto` switches it for you on the Gemini quota. Existing CLI, App and IDE sessions may need a restart. [Antigravity accounts](docs/antigravity.md)
 
+For OpenCode with several personal Google AI Ultra accounts, run `ccswap opencode-ultra login` once per account. Each account gets its own isolated OpenCode data directory, and `ccswap opencode-ultra run --auto-pick -- <args>` launches OpenCode on one that has not hit its monthly 402. [OpenCode Ultra accounts](docs/opencode-ultra.md)
+
 You usually don't need to restart Claude Code after a switch. Codex always needs one. See [restarts](https://github.com/errhythm/ccswap/blob/main/docs/how-it-works.md#restarts-and-session-behavior).
 
 ## Common tasks
 
 **Switch by quota.** `ccswap switch --strategy best` picks the account with the most quota left. `--strategy consume-first` picks the one whose weekly limit resets soonest, so none of it expires unused. [All switch options](https://github.com/errhythm/ccswap/blob/main/docs/commands.md#switch-accounts)
 
-**Switch automatically.** `ccswap auto` polls every 60 seconds and is safe to run while Claude Code works. Thresholds, per-model limits, cron mode and strategies are in [auto-switching](https://github.com/errhythm/ccswap/blob/main/docs/auto-switching.md).
+**Switch automatically.** `ccswap auto` polls every 60 seconds and is safe to run while Claude Code works. Thresholds, per-model limits, cron mode and strategies are in [auto-switching](https://github.com/errhythm/ccswap/blob/main/docs/auto-switching.md). To let open Claude Code sessions carry on after a switch without asking, run `ccswap config set claude.disableAccountDialog true`.
 
 Optional [five-hour window warming](docs/auto-switching.md#optional-five-hour-window-warming) sends a minimal Haiku prompt for idle Claude accounts. It uses subscription quota and is disabled by default.
 
-**Two accounts at once.** `ccswap run 2` launches Claude Code as account 2 in this terminal only. `ccswap map 2 ~/work` makes a bare `ccswap run` pick account 2 in that folder. [Session mode](https://github.com/errhythm/ccswap/blob/main/docs/session-mode.md)
+**Two accounts at once.** `ccswap run 2` launches Claude Code as account 2 in this terminal only. `ccswap map 2 ~/work` makes a bare `ccswap run` pick account 2 in that folder. `ccswap rc 2 laptop` is short for `ccswap run 2 -- remote-control --name laptop` (Remote Control; `-w` and `-c` are shortcuts). [Session mode](https://github.com/errhythm/ccswap/blob/main/docs/session-mode.md)
 
 **Codex sessions.** `ccswap codex run 2` launches an account in a private home; the default login runs plain Codex. [Codex session mode](https://github.com/errhythm/ccswap/blob/main/docs/codex.md#session-mode-codex-run)
 
@@ -74,7 +80,7 @@ Optional [five-hour window warming](docs/auto-switching.md#optional-five-hour-wi
 
 **Dashboard.** Run `ccswap` for the dashboard above, or `ccswap watch` for a live usage monitor. In Settings, **Quota display** chooses whether percentages count up or down. **Quota labels** chooses when to append “used” or “left”. To count down with plain percentages, set `ui.quotaDisplay` to `remaining` and `ui.quotaLabels` to `none` with `ccswap config set`. [Dashboard and menu bar](https://github.com/errhythm/ccswap/blob/main/docs/dashboard.md)
 
-**Menu bar (macOS).** `ccswap menubar` puts every provider's usage one click away: switch or add accounts, pick a switch strategy, turn auto-switch on and change settings from the popover. Turn on **Launch at login** in Settings to start the menu bar automatically when you sign in. It needs the extra: `uv tool install --force "ccswap[menubar]"`. Prefer a plain text menu? Set `menubar.style` to `classic`.
+**Menu bar (macOS).** `ccswap menubar` puts every provider's usage one click away: switch or add accounts, pick a switch strategy, turn auto-switch on and change settings from the popover. Each account also shows its use plan (`use now`, `after 14:30`, `blocked until Dec 9 08:00`), the same label as the `use` row in `ccswap list`. Turn on **Launch at login** in Settings to start the menu bar automatically when you sign in. It needs the extra: `uv tool install --force "ccswap[menubar]"`. Prefer a plain text menu? Set `menubar.style` to `classic`.
 
 **System tray (Windows).** Install with `uv tool install --force "ccswap[menubar]"`, then run `ccswap menubar` or the windowless `ccswap-tray` launcher. The tray shares the classic menu's Claude Code, Codex and Antigravity accounts and quotas, including Gemini Models 5h/weekly and Claude & GPT quotas. Left-click refreshes; right-click opens account actions and percentage display settings. Antigravity uses Windows Credential Manager. Use `ccswap menubar --install-service` for login startup and crash supervision, `--service-status` to inspect it, and `--uninstall-service` to stop and remove it. Startup requires a non-editable installation outside the source tree and H: drive. If Windows Startup Apps has disabled `ccswap-tray`, enable it there. Logs are in `~/.claude-swap-backup/tray.log` and `tray.stdout.log`.
 
@@ -106,6 +112,8 @@ The indicator shows a color-coded numeric usage badge icon (`0`–`99`, `!`, `?`
 
 **Quota in T3 Code.** `ccswap hub install` runs a small read-only server at login that speaks CLIProxyAPI's management API. In T3 Code, add a CLIProxyAPI hub with the URL `http://127.0.0.1:8317` and the key from `ccswap hub key`, and every ccswap account shows its quota there. No token leaves ccswap. [T3 Code hub](docs/hub.md)
 
+**Stop paid extra usage.** `ccswap guard install` runs a local proxy. Point Claude Code at it with `ANTHROPIC_BASE_URL=http://127.0.0.1:8318`, and once an account runs out of plan quota it answers with a 429 instead of letting the request bill as extra usage. [Extra-usage guard](docs/guard.md)
+
 **Inside Claude Code.** An optional statusline and a `/ccswap` pane, both off until you turn them on. [Statusline and mod](https://github.com/errhythm/ccswap/blob/main/docs/statusline-and-mod.md)
 
 ## Documentation
@@ -115,8 +123,10 @@ The indicator shows a color-coded numeric usage badge icon (`0`–`99`, `!`, `?`
 - [Session mode](https://github.com/errhythm/ccswap/blob/main/docs/session-mode.md)
 - [Codex accounts](https://github.com/errhythm/ccswap/blob/main/docs/codex.md)
 - [Antigravity accounts](docs/antigravity.md)
+- [OpenCode Ultra accounts](docs/opencode-ultra.md)
 - [Dashboard and menu bar](https://github.com/errhythm/ccswap/blob/main/docs/dashboard.md)
 - [T3 Code hub](docs/hub.md): show ccswap quota in T3 Code as a CLIProxyAPI hub
+- [Extra-usage guard](docs/guard.md): a local proxy that stops Claude Code before it bills paid extra usage
 - [Statusline and mod](https://github.com/errhythm/ccswap/blob/main/docs/statusline-and-mod.md)
 - [Configuration, backup and sharing](https://github.com/errhythm/ccswap/blob/main/docs/configuration.md)
 - [JSON output for scripting](https://github.com/errhythm/ccswap/blob/main/docs/json.md)

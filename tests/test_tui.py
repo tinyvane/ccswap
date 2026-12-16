@@ -280,13 +280,13 @@ class BlockingSnapshotSwitcher(FakeSwitcher):
         self.fetch_sets.append(fetch)
         if fetch is None:
             self.normal_started.set()
-            self.normal_release.wait(timeout=2)
+            assert self.normal_release.wait(timeout=30)
             self.normal_done.set()
             account = self.normal_account
         else:
             self.store_started.set()
             if self.block_store:
-                self.store_release.wait(timeout=2)
+                assert self.store_release.wait(timeout=30)
             self.store_done.set()
             account = self.store_account
         return AccountsSnapshot(
@@ -311,7 +311,7 @@ class BlockingErrorSnapshotSwitcher(ErrorSnapshotSwitcher):
 
     def accounts_snapshot(self, fetch: set[str] | None = None) -> AccountsSnapshot:
         self.started.set()
-        self.release.wait(timeout=2)
+        assert self.release.wait(timeout=30)
         return super().accounts_snapshot(fetch)
 
 
@@ -335,19 +335,24 @@ def make_app(
     *,
     start: str = "dashboard",
     detected: str | None = None,
+    manual_poll: bool = False,
 ):
     from ccswap.tui.app import CswapApp
 
     # Existing Claude-focused Pilot tests should not instantiate the real
     # Codex switcher (and thereby consult real credentials). Combined-view
     # tests inject the provider fake they need explicitly.
-    return CswapApp(
+    app = CswapApp(
         fake,
         codex_switcher=codex or FakeSwitcher([], fake.backup_dir),
         agy_switcher=FakeSwitcher([], fake.backup_dir),
         start=start,
         detected=detected,
     )
+    if manual_poll:
+        # Keep the periodic poll out of tests that drive refreshes explicitly.
+        app.POLL_INTERVAL_S = 3600
+    return app
 
 
 def card(acc, width, *, now=None, palette=None, mask=False, show_tag=True,
@@ -378,21 +383,25 @@ def snap_of(app, provider: str = "claude") -> AccountsSnapshot | None:
     return app.snapshots[provider]
 
 
-async def settle(pilot) -> None:
+async def settle(pilot, *, group: str | None = None) -> None:
     """Let thread workers finish and their UI updates apply.
 
     The (fake) auto engine worker deliberately runs until its screen stops
     it, so waiting on it would block; wait on everything else.
     """
     app = pilot.app
-    pending = [w for w in app.workers if w.group != "engine"]
+    pending = [
+        worker
+        for worker in app.workers
+        if worker.group != "engine" and (group is None or worker.group == group)
+    ]
     if pending:
         await app.workers.wait_for_complete(pending)
     await pilot.pause()
     await pilot.pause()
 
 
-async def wait_event(event: threading.Event, timeout: float = 1.0) -> None:
+async def wait_event(event: threading.Event, timeout: float = 10.0) -> None:
     assert await asyncio.to_thread(event.wait, timeout)
 
 
@@ -604,6 +613,23 @@ class TestSnapshotSource:
         source.take()
         source.take(full=True)
         assert fake.fetch_sets == [None, None, None]
+
+    def test_a_restored_older_reading_re_ranks_the_use_plans(self, tmp_path):
+        newer = make_account(1, active=True, entry=make_usage_at(200.0))
+        older = dataclasses.replace(
+            make_account(1, active=True, entry=make_usage_at(100.0)),
+            use_plan={"state": "use-now", "until": None, "unused_pct": None, "why": None},
+        )
+        fake, source = self._source(tmp_path, [newer])
+        ranked = []
+        fake.snapshot_use_plans = lambda accounts: ranked.append(accounts) or {
+            "1": {"state": "waiting", "until": None, "unused_pct": None, "why": "5h at 95%"}}
+        source.take()
+        assert ranked == []  # nothing replaced, the snapshot's own plans stand
+        fake._accounts = [older]
+        acc = source.take().accounts[0]
+        assert acc.usage.fetched_at == 200.0 and acc.use_plan["state"] == "waiting"
+        assert ranked and ranked[0][0].usage.fetched_at == 200.0
 
     def test_store_only_never_fetches(self, tmp_path):
         fake, source = self._source(tmp_path)
@@ -1129,7 +1155,14 @@ class TestDashboard:
             await pilot.press("down", "down", "down", "enter")
             await pilot.pause()
             ids = [item.action_id for item in menu.query(MenuItem)]
-            assert ids == ["add-login:claude", "add-token", "add-login:codex", "add-login:agy", "back"]
+            assert ids == [
+                "add-login:claude",
+                "add-token",
+                "add-login:codex",
+                "add-login:agy",
+                "add-login:opencode-ultra",
+                "back",
+            ]
             await pilot.press("escape")
             await pilot.pause()
             ids = [item.action_id for item in menu.query(MenuItem)]
@@ -1573,7 +1606,8 @@ class TestDashboard:
                 claude_current,
                 accounts=(
                     dataclasses.replace(
-                        claude_current.accounts[0], usage=make_usage_at(300.0, pct=33.0)
+                        claude_current.accounts[0], usage=make_usage_at(300.0, pct=33.0),
+                        use_plan={"state": "use-now", "until": None, "unused_pct": None, "why": None},
                     ),
                 ),
             )
@@ -1591,6 +1625,8 @@ class TestDashboard:
                 300.0,
                 200.0,
             )
+            # The use plan was computed on the merged usage, so it comes along.
+            assert claude_row.use_plan["state"] == "use-now"
             assert (
                 claude_row.org_uuid,
                 claude_row.org_name,
@@ -1627,15 +1663,11 @@ class TestDashboard:
             [make_account(1, active=True, email="safe@example.com")], tmp_path
         )
         codex = BlockingErrorSnapshotSwitcher([], tmp_path)
-        app = make_app(claude, codex)
+        app = make_app(claude, codex, manual_poll=True)
         async with app.run_test(size=(100, 32)) as pilot:
             await wait_event(codex.started)
-            await pilot.pause()
+            await settle(pilot, group="refresh-normal:claude")
             from ccswap.tui.dashboard import DashboardScreen
-            for _ in range(20):
-                if snap_of(app, "claude") is not None:
-                    break
-                await pilot.pause()
             from ccswap.tui.widgets import AccountsPanel
 
             widget = app.screen.query_one(AccountsPanel)
@@ -1648,11 +1680,9 @@ class TestDashboard:
 
             monkeypatch.setattr(widget, "refresh", tracked_refresh)
             codex.release.set()
-            for _ in range(20):
-                if app._last_refresh_error["codex"]:
-                    break
-                await pilot.pause()
-            await pilot.pause()
+            async with asyncio.timeout(10):
+                while not refresh_errors or not refresh_errors[-1]:
+                    await pilot.pause()
 
             assert isinstance(app.screen, DashboardScreen) and widget.is_mounted
             # A slow runner may repaint once before the error lands; the
@@ -1924,10 +1954,11 @@ class TestDashboard:
     @pytest.mark.parametrize(
         "view, shown",
         [
-            ("combined", ["Claude Code", "Codex", "Antigravity"]),
+            ("combined", ["Claude Code", "Codex", "Antigravity", "OpenCode Ultra"]),
             ("claude", ["Claude Code"]),
             ("codex", ["Codex"]),
             ("agy", ["Antigravity"]),
+            ("opencode-ultra", ["OpenCode Ultra"]),
         ],
     )
     async def test_empty_state_lists_the_view_providers_commands(self, tmp_path, view, shown):
@@ -1943,8 +1974,12 @@ class TestDashboard:
             assert lines[0] == "No accounts yet. Sign in to a tool, then save that login:"
             listed = [line.split()[0] for line in lines if line.startswith("  ")]
             assert listed == [name.split()[0] for name in shown]
-            commands = {"Claude Code": "ccswap add", "Codex": "ccswap codex add",
-                        "Antigravity": "ccswap agy add"}
+            commands = {
+                "Claude Code": "ccswap add",
+                "Codex": "ccswap codex add",
+                "Antigravity": "ccswap agy add",
+                "OpenCode Ultra": "ccswap opencode-ultra add",
+            }
             for name in shown:
                 assert any(l.strip().startswith(name) and l.endswith(commands[name]) for l in lines)
             assert lines[-1] == "Or pick Add account… in the menu below."
@@ -2123,18 +2158,16 @@ class TestWatchScreen:
         normal = make_account(1, active=True, entry=make_usage_at(100.0, pct=10.0))
         store = make_account(1, active=True, entry=make_usage_at(200.0, pct=80.0))
         fake = BlockingSnapshotSwitcher(normal, store, tmp_path)
-        app = make_app(fake)
+        app = make_app(fake, manual_poll=True)
 
         async with app.run_test(size=(100, 40)) as pilot:
             await wait_event(fake.normal_started)
             app._tick()
-            await wait_event(fake.store_done)
-            await pilot.pause()
+            await settle(pilot, group="refresh-store:claude")
             assert snap_of(app).accounts[0].usage.last_good["five_hour"]["pct"] == 80.0
 
             fake.normal_release.set()
-            await wait_event(fake.normal_done)
-            await pilot.pause()
+            await settle(pilot, group="refresh-normal:claude")
             assert snap_of(app).accounts[0].usage.last_good["five_hour"]["pct"] == 80.0
             assert fake.fetch_sets == [None, set()]
 
@@ -2153,7 +2186,7 @@ class TestWatchScreen:
         # the deliberately out-of-order overlapping second pass.
         claude.normal_release.set()
         codex.normal_release.set()
-        app = make_app(claude, codex)
+        app = make_app(claude, codex, manual_poll=True)
         async with app.run_test(size=(100, 40)) as pilot:
             await settle(pilot)
             assert snap_of(app, "claude").accounts[0].email == "claude-seed@example.com"
@@ -2180,14 +2213,12 @@ class TestWatchScreen:
             await wait_event(claude.normal_started)
             await wait_event(codex.normal_started)
             codex.normal_release.set()
-            await wait_event(codex.normal_done)
-            await pilot.pause()
+            await settle(pilot, group="refresh-normal:codex")
             assert snap_of(app, "codex").accounts[0].email == "codex-first@example.com"
             assert snap_of(app, "claude").accounts[0].email == "claude-seed@example.com"
 
             claude.normal_release.set()
-            await wait_event(claude.normal_done)
-            await pilot.pause()
+            await settle(pilot, group="refresh-normal:claude")
             assert snap_of(app, "claude").accounts[0].email == "claude-late@example.com"
             assert snap_of(app, "claude").accounts[0].usage.last_good["five_hour"]["pct"] == 63.0
             assert snap_of(app, "codex").accounts[0].usage.last_good["five_hour"]["pct"] == 81.0
@@ -2199,13 +2230,12 @@ class TestWatchScreen:
         codex_acc = make_account(1, active=True, email="hung@example.com")
         claude = BlockingSnapshotSwitcher(claude_acc, claude_acc, tmp_path)
         codex = BlockingSnapshotSwitcher(codex_acc, codex_acc, tmp_path)
-        app = make_app(claude, codex)
+        app = make_app(claude, codex, manual_poll=True)
         async with app.run_test(size=(100, 40)) as pilot:
             await wait_event(claude.normal_started)
             await wait_event(codex.normal_started)
             claude.normal_release.set()
-            await wait_event(claude.normal_done)
-            await pilot.pause()
+            await settle(pilot, group="refresh-normal:claude")
             assert snap_of(app, "claude").accounts[0].email == "repainted@example.com"
             assert snap_of(app, "codex") is None
             codex.normal_release.set()
@@ -2248,18 +2278,16 @@ class TestWatchScreen:
         normal = make_account(1, active=True, entry=make_usage_at(200.0, pct=80.0))
         store = make_account(1, active=True, entry=make_usage_at(100.0, pct=10.0))
         fake = BlockingSnapshotSwitcher(normal, store, tmp_path)
-        app = make_app(fake)
+        app = make_app(fake, manual_poll=True)
 
         async with app.run_test(size=(100, 40)) as pilot:
             await wait_event(fake.normal_started)
             app._tick()
-            await wait_event(fake.store_done)
-            await pilot.pause()
+            await settle(pilot, group="refresh-store:claude")
             assert snap_of(app).accounts[0].usage.last_good["five_hour"]["pct"] == 10.0
 
             fake.normal_release.set()
-            await wait_event(fake.normal_done)
-            await pilot.pause()
+            await settle(pilot, group="refresh-normal:claude")
             assert snap_of(app).accounts[0].usage.last_good["five_hour"]["pct"] == 80.0
 
     async def test_repeated_ticks_keep_store_lane_single_flight(self, tmp_path):
@@ -2267,7 +2295,7 @@ class TestWatchScreen:
         store = make_account(1, active=True, entry=make_usage_at(200.0, pct=80.0))
         fake = BlockingSnapshotSwitcher(normal, store, tmp_path)
         fake.block_store = True
-        app = make_app(fake)
+        app = make_app(fake, manual_poll=True)
 
         async with app.run_test(size=(100, 40)):
             await wait_event(fake.normal_started)
@@ -2283,7 +2311,7 @@ class TestWatchScreen:
 
     async def test_store_only_mode_launches_only_store_lane(self, tmp_path):
         fake = self._fake(tmp_path)
-        app = make_app(fake)
+        app = make_app(fake, manual_poll=True)
         async with app.run_test(size=(100, 40)) as pilot:
             await settle(pilot)
             fake.fetch_sets.clear()
@@ -2435,7 +2463,12 @@ class TestAutoScreen:
             codex.fetch_sets.clear()
             await pilot.press("g")  # hidden binding uses remembered Claude default
             await settle(pilot)
-            assert app._store_only == {"claude": True, "codex": False, "agy": False}
+            assert app._store_only == {
+                "claude": True,
+                "codex": False,
+                "agy": False,
+                "opencode-ultra": False,
+            }
             assert claude.fetch_sets and claude.fetch_sets[-1] == set()
             assert codex.fetch_sets and codex.fetch_sets[-1] is None
 
@@ -2935,11 +2968,11 @@ class TestMaskToggle:
             await settle(pilot)
             from ccswap.tui.widgets import AccountsPanel
 
-            assert "Mask off" in footer_labels(app.screen)
+            assert "Mask off" in await footer_after(pilot)
             assert "alice@acme.com" in app.screen.query_one(AccountsPanel).render_text().plain
             await pilot.press("m")
             await settle(pilot)
-            assert "Mask on" in footer_labels(app.screen)
+            assert "Mask on" in await footer_after(pilot)
             assert "Mask off" not in footer_labels(app.screen)
             plain = app.screen.query_one(AccountsPanel).render_text().plain
             assert "alice@acme.com" not in plain
@@ -3188,7 +3221,7 @@ class TestSettingsScreen:
             ("setting:theme", "ui.theme", "dark", "enter"),
             ("setting:theme", "ui.theme", "light", "left"),
             ("setting:view", "ui.view", "claude", "right"),
-            ("setting:view", "ui.view", "agy", "left"),
+            ("setting:view", "ui.view", "opencode-ultra", "left"),
             ("setting:mask", "ui.mask", "on", "enter"),
             ("setting:quota", "ui.quotaDisplay", "remaining", "enter"),
             ("setting:threshold", "autoswitch.threshold", "95.0", "enter"),
@@ -3566,8 +3599,8 @@ def test_view_help_names_all_four_views():
     from ccswap.tui.option_help import option_help
 
     text = option_help("setting:view")
-    assert len(tabs()) == 4
-    assert all(word in text for word in ("all providers", "Claude Code", "Codex", "Antigravity"))
+    assert len(tabs()) == 5
+    assert all(word in text for word in ("all providers", "Claude Code", "Codex", "Antigravity", "OpenCode Ultra"))
 
 
 def test_top_level_help_lists_agy():

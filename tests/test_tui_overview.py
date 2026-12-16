@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 import pytest
 
+from ccswap import oauth
 from ccswap.models import AccountSnapshot
 from ccswap.quota_display import QuotaDirection, QuotaDisplay, QuotaLabels
 from ccswap.tui import overview
@@ -35,11 +36,18 @@ def _no_claude_plugin_list():
 
 @pytest.fixture
 def frozen(monkeypatch):
-    """One clock for every view, in UTC."""
+    """One clock for every view, in UTC, scoped to the three snapshot providers."""
+    from ccswap import providers as registry
+
     if not hasattr(time, "tzset"):
         pytest.skip("POSIX timezone selection")
     monkeypatch.setenv("TZ", "UTC")
     time.tzset()
+    monkeypatch.setattr(
+        registry,
+        "PROVIDERS",
+        {pid: registry.PROVIDERS[pid] for pid in ("claude", "codex", "agy")},
+    )
     monkeypatch.setattr(overview, "clock", lambda: FROZEN)
     monkeypatch.setattr("ccswap.tui.app.time", SimpleNamespace(time=lambda: FROZEN))
     yield
@@ -375,3 +383,96 @@ def test_window_past_its_reset_is_a_row_drawn_as_unknown():
         _acc(2, "b@x.com", _passed_entry()), "claude", width=132, now=FROZEN, palette=Palette.DARK
     ).plain
     assert "5h" in compact and "19%" not in compact and "(!)" not in compact
+
+
+def _plan_acc(plan, **last_good):
+    last_good.setdefault("seven_day", _win(40, 3 * 86400))
+    return dataclasses.replace(_acc(1, "a@x.com", _entry(**last_good), active=True), use_plan=plan)
+
+
+def _full(acc) -> str:
+    return overview.account_block(acc, "claude", width=132, now=FROZEN, palette=Palette.DARK).plain
+
+
+def _compact(acc, width=132) -> str:
+    return overview.compact_block(acc, "claude", width=width, now=FROZEN, palette=Palette.DARK).plain
+
+
+def test_use_plan_line_and_compact_marker_for_each_state():
+    until = FROZEN + 3600
+    clock = overview.clock_at(until, FROZEN)
+    cases = [
+        ({"state": "use-now", "until": None, "unused_pct": None, "why": None}, "use now   7d resets soonest", "now"),
+        ({"state": "waiting", "until": until, "unused_pct": None, "why": "5h at 95%"}, "use after ", f"wait {clock}"),
+        ({"state": "blocked", "until": until, "unused_pct": None, "why": "7d"}, "use blocked until ", "blocked"),
+        ({"state": "unused", "until": until, "unused_pct": 42.4, "why": None}, "use ~42% of 7d unused at reset ", "~42% unused"),
+        ({"state": "later", "until": None, "unused_pct": None, "why": None}, "use later", None),
+    ]
+    for plan, line, marker in cases:
+        acc = _plan_acc(plan)
+        assert line in _full(acc)
+        compact = _compact(acc)
+        if marker:
+            assert marker in compact
+        else:
+            assert "later" not in compact
+    assert "5h at 95%" in _full(_plan_acc(cases[1][0]))
+    assert "7d full" in _full(_plan_acc(cases[2][0]))
+    # a narrow row keeps the marker on a line of its own instead of cutting it
+    assert "now" in _compact(_plan_acc(cases[0][0]), width=30)
+
+
+@pytest.mark.parametrize("plan", [None, {}, {"state": "unused", "until": None, "unused_pct": None}])
+def test_missing_or_odd_use_plan_shows_nothing(plan):
+    acc = _plan_acc(plan)
+    assert "use " not in _full(acc)
+    assert "unused" not in _compact(acc)
+
+
+def test_usage_detail_markers(monkeypatch):
+    # oauth reads the real clock; the fixtures live at FROZEN.
+    for name in ("window_reset_passed", "recent_early_resets"):
+        monkeypatch.setattr(oauth, name, lambda u, now=FROZEN, f=getattr(oauth, name): f(u, now))
+    acc = _plan_acc(None, spend_off={"reason": "out_of_credits", "user_disabled": False})
+    assert "$$ off (out of credits)" in _full(acc)
+    assert "$$" not in _compact(acc)
+    assert "(turned off)" in _full(_plan_acc(None, spend_off={"user_disabled": True}))
+    spend = {"used": 5.0, "limit": 5.0, "pct": 100.0, "limit_reached": True}
+    assert "(!)" in _full(_plan_acc(None, spend=spend))
+    assert "(!)" not in _full(_plan_acc(None, spend={**spend, "limit_reached": False, "pct": 50.0}))
+    binding = _full(_plan_acc(None, five_hour=_win(10, 3600), binding="7d"))
+    assert [ln for ln in binding.splitlines() if "binding" in ln][0].lstrip().startswith("7d")
+    assert "binding" not in _full(_plan_acc(None, binding="7d", seven_day=_win(40, -60)))
+    scoped = [{"name": "Fable", "pct": 10.0, "resets_at": _iso(86400), "share": 50.0}]
+    assert "max 50% of 7d" in _full(_plan_acc(None, scoped=scoped))
+    due = _iso(-600)
+    early = [{"window": "5h", "due": due, "seen_at": FROZEN - 60}]
+    text = _full(_plan_acc(None, early_resets=early))
+    assert f"Early 5h reset early, was due {oauth.format_reset(due)[1]}" in text
+    assert "Early" not in _full(_plan_acc(None, early_resets=[{"window": 1}, "x"]))
+
+
+@pytest.mark.asyncio
+async def test_opencode_ultra_renders_dynamically_in_tui(tmp_path, monkeypatch, provider_factory):
+    from ccswap.tui.data import PROVIDERS
+
+    ultra_usage = {
+        "spend": {"used": 42.5, "limit": 180.0, "pct": 23.6, "currency": "USD"},
+        "scoped": [{"name": "30d Ultra", "window": "30d", "pct": 23.6}],
+    }
+    ultra = FakeSwitcher(
+        [_acc(1, "user1@gmail.com", _entry(**ultra_usage), active=False, org="OpenCode Ultra")],
+        tmp_path,
+    )
+    ultra.accounts_snapshot = _frozen_snapshot(ultra)
+    provider_factory("opencode-ultra", lambda debug=False: ultra)
+    monkeypatch.setattr(overview, "clock", lambda: FROZEN)
+    monkeypatch.setattr("ccswap.tui.app.time", SimpleNamespace(time=lambda: FROZEN))
+
+    app = _app(tmp_path)
+    async with app.run_test(size=(132, 40)) as pilot:
+        await settle(pilot)
+        assert "opencode-ultra" in list(PROVIDERS)
+        assert _panels(app) == list(PROVIDERS)
+        drawn = _drawn(app.screen.query_one("#panel-opencode-ultra"))
+        assert "user1@gmail.com" in drawn

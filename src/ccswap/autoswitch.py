@@ -327,6 +327,16 @@ class AutoSwitchEvent:
     def human(self, mode: QuotaDisplay = QuotaDisplay()) -> str:  # pragma: no cover - overridden
         return self.kind
 
+    @property
+    def dedup_key(self) -> str | None:
+        """What makes two sends of a repeating kind the same notification.
+
+        None (the default) keys on the message with digits ignored. A kind
+        whose message differs only in digits between distinct subjects (two
+        accounts, say) returns its subject here so each is sent.
+        """
+        return None
+
 
 @dataclass(frozen=True)
 class WarmupEvent(AutoSwitchEvent):
@@ -484,6 +494,72 @@ class NoSwitchEvent(AutoSwitchEvent):
         return f"no switch: {self.reason}" + (f" ({detail})" if detail else "")
 
 
+_BLOCKED_REASON_WORDS = {
+    "no-candidates": "no other account is in rotation",
+    "no-comparison": "no other account's usage can be read",
+    "no-qualifying-candidate": "no other account has enough room to switch to",
+    "no-viable-target": "no other account can be activated",
+}
+
+_CANDIDATE_STATUS_WORDS = {
+    "skip-live-session": "is in use by a live session",
+    "skip-live-login": "is held by the live login",
+    "identity-conflict": "holds a different account's login",
+    "invalid_grant": "needs logging in again",
+    "quarantined": "is quarantined",
+    "api-key": "is an API-key account outside rotation",
+    "usage-unknown": "has unreadable usage",
+}
+
+
+@dataclass(frozen=True)
+class SwitchBlockedEvent(AutoSwitchEvent):
+    """The active account is over its line and auto found nowhere to go.
+
+    Sent beside the ``no-switch`` event of the same tick, which only logs.
+    ``candidates`` holds one ``"#<number> <status>"`` per other account:
+    a skip reason (``skip-live-session``), ``quarantined``, ``api-key``,
+    ``usage-unknown``, or its reading (``88%``).
+    """
+
+    kind: ClassVar[str] = "switch-blocked"
+    active: dict  # account_ref shape
+    used_pct: float | None
+    gate: str  # window label of the gate that tripped; "" for the shared threshold
+    gate_pct: float
+    reason: str
+    candidates: list[str] = field(default_factory=list)
+
+    @property
+    def dedup_key(self) -> str | None:
+        return f"{self.active.get('number')}|{self.active.get('email')}"
+
+    def _fields(self) -> dict:
+        return {
+            "active": self.active,
+            "usedPct": self.used_pct,
+            "gate": self.gate,
+            "gatePct": self.gate_pct,
+            "reason": self.reason,
+            "candidates": self.candidates,
+        }
+
+    def human(self, mode: QuotaDisplay = QuotaDisplay()) -> str:
+        who = f"Account-{self.active.get('number')}"
+        if self.active.get("email"):
+            who += f" ({self.active['email']})"
+        reading = "usage unknown" if self.used_pct is None else f"{self.used_pct:.10g}%"
+        gate = ", ".join(filter(None, (self.gate, f"switch at {self.gate_pct:.10g}%")))
+        why = _BLOCKED_REASON_WORDS.get(self.reason, self.reason)
+        peers = []
+        for entry in self.candidates:
+            number, _, status = entry.partition(" ")
+            words = f"is at {status}" if status.endswith("%") else _CANDIDATE_STATUS_WORDS.get(status, status)
+            peers.append(f"Account-{number.lstrip('#')} {words}")
+        detail = f" ({'; '.join(peers)})" if peers else ""
+        return f"{who} is at {reading} ({gate}) and cannot switch: {why}{detail}"
+
+
 @dataclass(frozen=True)
 class QuarantineEvent(AutoSwitchEvent):
     kind: ClassVar[str] = "account-quarantined"
@@ -557,6 +633,55 @@ class ErrorEvent(AutoSwitchEvent):
 
 
 @dataclass(frozen=True)
+class SpendAlertEvent(AutoSwitchEvent):
+    """Base for the extra usage spend alerts below; each subclass sets ``kind``."""
+
+    account: dict
+    used: float
+    limit: float | None
+    currency: str
+    delta: float
+    unlimited: bool = False
+
+    def _fields(self) -> dict:
+        return {
+            "account": self.account,
+            "used": round(self.used, 2),
+            "limit": None if self.limit is None else round(self.limit, 2),
+            "currency": self.currency,
+            "delta": round(self.delta, 2),
+            "unlimited": self.unlimited,
+        }
+
+    def human(self, mode: QuotaDisplay = QuotaDisplay()) -> str:
+        who = f"Account-{self.account.get('number')}"
+        if self.account.get("email"):
+            who += f" ({self.account['email']})"
+        sym = "$" if self.currency == "USD" else f"{self.currency} "
+        cap = "unlimited" if self.unlimited or self.limit is None else f"{sym}{self.limit:,.2f} cap"
+        if self.kind == "spend-active":
+            return f"extra usage active on {who}: {sym}{self.used:,.2f} spent ({cap})"
+        return (
+            f"extra usage increased on {who}: +{sym}{self.delta:,.2f} "
+            f"(total {sym}{self.used:,.2f}, {cap})"
+        )
+
+
+@dataclass(frozen=True)
+class SpendActiveEvent(SpendAlertEvent):
+    """Extra usage spend began on an account (0 -> >0)."""
+
+    kind: ClassVar[str] = "spend-active"
+
+
+@dataclass(frozen=True)
+class SpendIncreaseEvent(SpendAlertEvent):
+    """An account's extra usage spend rose by at least ``notify.spendStepUsd``."""
+
+    kind: ClassVar[str] = "spend-increase"
+
+
+@dataclass(frozen=True)
 class ConfigWarningEvent(AutoSwitchEvent):
     """A configuration value is syntactically fine but provably inert (e.g.
     an ``autoswitch.model`` name no account reports). Not an error: the
@@ -620,16 +745,32 @@ _earliest_future_reset_ts = poll_policy.earliest_future_reset_ts
 _parse_reset_ts = poll_policy.parse_reset_ts
 
 
-def _credits_confirmed_out(value: dict | str | None) -> bool:
+def _credits_confirmed_out(
+    value: dict | str | None, *, allow_unlimited: bool = False
+) -> bool:
     """A reading shows extra usage off or at its monthly limit. An unreadable
     one (an expired token, a failed fetch) shows nothing either way."""
-    return isinstance(value, dict) and not _spend_has_room(value)
+    return isinstance(value, dict) and not _spend_has_room(
+        value, allow_unlimited=allow_unlimited
+    )
 
 
-def _spend_has_room(value: dict | str | None) -> bool:
-    """Extra usage is on and its monthly limit is not reached."""
+def _spend_has_room(
+    value: dict | str | None, *, allow_unlimited: bool = False
+) -> bool:
+    """Extra usage is on and its monthly limit is not reached.
+
+    Uncapped (``unlimited``) spend has no ceiling to bound paid overage, so it
+    only counts as room when the user explicitly opts in.
+    """
     spend = value.get("spend") if isinstance(value, dict) else None
-    pct = spend.get("pct") if isinstance(spend, dict) else None
+    if not isinstance(spend, dict):
+        return False
+    if spend.get("limit_reached") is True:
+        return False
+    if spend.get("unlimited") is True:
+        return allow_unlimited
+    pct = spend.get("pct")
     return not isinstance(pct, bool) and isinstance(pct, (int, float)) and pct < 100
 
 
@@ -785,6 +926,14 @@ def _waste_claimed(book: dict, key: str, reset: float) -> bool:
 
 def _ref(number: str, email: str) -> dict:
     return {"number": int(number), "email": email}
+
+
+def _candidate_readings(numbers: list[str], headroom: dict[str, float | None]) -> list[str]:
+    """``"#2 88%"`` per candidate, or ``"#2 usage-unknown"``."""
+    return [
+        f"#{n} {100.0 - headroom[n]:.10g}%" if headroom.get(n) is not None else f"#{n} usage-unknown"
+        for n in numbers
+    ]
 
 
 def _headroom_by_account(
@@ -1256,6 +1405,159 @@ class AutoSwitchEngine:
             )
             return TickOutcome.ERROR
 
+    @staticmethod
+    def _parse_spend_baseline(raw: object) -> tuple[float, float | None] | None:
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw) and raw >= 0:
+            return float(raw), None
+        if isinstance(raw, dict):
+            used = raw.get("used")
+            if isinstance(used, (int, float)) and not isinstance(used, bool) and math.isfinite(used) and used >= 0:
+                fetched = raw.get("fetchedAt")
+                fetched_f = (
+                    float(fetched)
+                    if isinstance(fetched, (int, float)) and not isinstance(fetched, bool) and math.isfinite(fetched)
+                    else None
+                )
+                return float(used), fetched_f
+        return None
+
+    def _check_spend_alerts(
+        self,
+        usage: dict,
+        entries: Mapping[str, UsageEntry] | None = None,
+        state: dict | None = None,
+    ) -> None:
+        """Emit ``spend-active`` when extra usage starts (0 -> >0) and
+        ``spend-increase`` whenever an account's spend rises by at least
+        ``notify.spendStepUsd``.
+
+        Baselines persist in ``autoswitch_state.json`` under the state lock so
+        ``auto --once`` can fire alerts across invocations and two concurrent
+        engines (menu bar + daemon) never both emit the same alert.
+        """
+        try:
+            from ccswap.settings import load_notify_settings
+
+            step = load_notify_settings(self.switcher.backup_dir).spend_step_usd
+            accounts = (self.switcher._get_sequence_data() or {}).get("accounts", {})
+            observations: list[tuple[str, float, float | None, dict, float | None, str, bool]] = []
+            for num, value in usage.items():
+                if not isinstance(value, dict):
+                    continue
+                spend = value.get("spend")
+                if not isinstance(spend, dict):
+                    continue
+                used = spend.get("used")
+                if (
+                    isinstance(used, bool)
+                    or not isinstance(used, (int, float))
+                    or not math.isfinite(used)
+                    or used < 0
+                ):
+                    continue
+                used_f = float(used)
+                entry = entries.get(num) if entries is not None else None
+                fetched = getattr(entry, "fetched_at", None)
+                fetched_f = (
+                    float(fetched)
+                    if isinstance(fetched, (int, float)) and not isinstance(fetched, bool) and math.isfinite(fetched)
+                    else None
+                )
+                acct_meta = accounts.get(num) or {}
+                email = acct_meta.get("email") or self.switcher.account_email(num) or ""
+                org = acct_meta.get("organizationUuid") or ""
+                key = f"{email.lower()}:{org}" if email else str(num)
+                ref = {"number": num, "email": email}
+                limit = spend.get("limit")
+                currency = str(spend.get("currency") or "USD")
+                unlimited = bool(spend.get("unlimited") or limit is None)
+                observations.append((key, used_f, fetched_f, ref, limit, currency, unlimited))
+            if not observations:
+                return
+
+            def apply(book: dict) -> tuple[list[SpendAlertEvent], bool]:
+                events: list[SpendAlertEvent] = []
+                dirty = False
+                for key, used_f, fetched_f, ref, limit, currency, unlimited in observations:
+                    record = {"used": used_f}
+                    if fetched_f is not None:
+                        record["fetchedAt"] = fetched_f
+                    prev_entry = self._parse_spend_baseline(book.get(key))
+                    if prev_entry is None:
+                        book[key] = record
+                        dirty = True
+                        continue
+                    prev, prev_fetched = prev_entry
+                    # Another engine's older cached reading must never move the
+                    # baseline: rewinding it duplicates an alert, and comparing a
+                    # pre-reset reading to a post-reset baseline fakes one.
+                    if fetched_f is not None and prev_fetched is not None and fetched_f < prev_fetched:
+                        continue
+                    if used_f < prev:
+                        if fetched_f is not None and prev_fetched is not None and fetched_f == prev_fetched:
+                            continue
+                        # Billing cycle reset.
+                        book[key] = record
+                        dirty = True
+                        continue
+                    delta = used_f - prev
+                    if delta <= 0:
+                        continue
+                    if prev == 0.0 and used_f > 0.0:
+                        book[key] = record
+                        dirty = True
+                        events.append(
+                            SpendActiveEvent(
+                                account=ref,
+                                used=used_f,
+                                limit=limit,
+                                currency=currency,
+                                delta=delta,
+                                unlimited=unlimited,
+                            )
+                        )
+                    elif delta >= step:
+                        book[key] = record
+                        dirty = True
+                        events.append(
+                            SpendIncreaseEvent(
+                                account=ref,
+                                used=used_f,
+                                limit=limit,
+                                currency=currency,
+                                delta=delta,
+                                unlimited=unlimited,
+                            )
+                        )
+                return events, dirty
+
+            if self.dry_run:
+                if not hasattr(self, "_spend_seen"):
+                    saved = (state if state is not None else self._read_state()).get("spendBaseline")
+                    self._spend_seen: dict = dict(saved) if isinstance(saved, dict) else {}
+                claimed, _ = apply(self._spend_seen)
+            else:
+                saved = (state if state is not None else self._read_state()).get("spendBaseline")
+                probe = dict(saved) if isinstance(saved, dict) else {}
+                _, dirty = apply(probe)
+                if not dirty:
+                    return
+                claimed = []
+
+                def store(s: dict) -> None:
+                    current_book = s.get("spendBaseline")
+                    current_book = dict(current_book) if isinstance(current_book, dict) else {}
+                    events, _ = apply(current_book)
+                    claimed.extend(events)
+                    s["spendBaseline"] = current_book
+
+                self._mutate_state(store)
+
+            for event in claimed:
+                self._emit(event)
+        except Exception:
+            _logger.debug("spend alert check failed", exc_info=True)
+
     def _check_waste(self, usage: dict) -> None:
         """Warn once per account per weekly reset when much of it is unused.
 
@@ -1501,6 +1803,7 @@ class AutoSwitchEngine:
         )
 
         self._check_waste(usage)
+        self._check_spend_alerts(usage, entries=entries, state=state)
 
         if not self._model_check_done:
             self._check_model_names(quarantined, usage)
@@ -1522,7 +1825,10 @@ class AutoSwitchEngine:
             # Switched away and back by hand between ticks: the same slot, a newer switch.
             or parked_switch != self._last_switch_stamp()
             or self._clears_gates(usage.get(current), headroom.get(current), settings.threshold)
-            or _credits_confirmed_out(usage.get(current))
+            or _credits_confirmed_out(
+                usage.get(current),
+                allow_unlimited=settings.credit_fallback_allow_unlimited,
+            )
         ):
             # Left by hand, back under its gates on free quota, or out of
             # credits: the park is over, and a later credit top-up must not revive it.
@@ -1745,6 +2051,14 @@ class AutoSwitchEngine:
             # re-polling at full cadence.
             self._blocked_wait_long = True
             self._emit(NoSwitchEvent(reason="no-candidates"))
+            self._emit_switch_blocked(
+                trigger, "no-candidates", active_ref, usage.get(current), headroom.get(current),
+                [
+                    f"#{n} {'quarantined' if n in quarantined else 'api-key'}"
+                    for n in self.switcher.switchable_account_numbers()
+                    if n != current
+                ],
+            )
             return TickOutcome.BLOCKED
 
         consume_first = settings.strategy == "consume-first"
@@ -1944,7 +2258,10 @@ class AutoSwitchEngine:
             current == fallback
             and parked_on == current
             and trigger in ("at-limit", "proactive")
-            and _spend_has_room(usage.get(current))
+            and _spend_has_room(
+                usage.get(current),
+                allow_unlimited=settings.credit_fallback_allow_unlimited,
+            )
         ):
             # Parked on paid credits: leave only for a peer with real room,
             # not a sliver that sends us straight back.
@@ -1971,7 +2288,10 @@ class AutoSwitchEngine:
                 headroom.get(n) is not None and headroom[n] <= 0
                 for n in oauth_candidates
             )
-            and _spend_has_room(usage.get(fallback))
+            and _spend_has_room(
+                usage.get(fallback),
+                allow_unlimited=settings.credit_fallback_allow_unlimited,
+            )
             # A weeklyCaps cap is not the limit: its real quota comes first.
             and self._uncapped_spent(entries.get(fallback))
         ):
@@ -1987,6 +2307,10 @@ class AutoSwitchEngine:
                         reason="no-comparison",
                         detail="no candidate has readable usage",
                     )
+                )
+                self._emit_switch_blocked(
+                    trigger, "no-comparison", active_ref, usage.get(current), headroom.get(current),
+                    _candidate_readings(oauth_candidates, headroom),
                 )
                 return TickOutcome.BLOCKED
             if trigger == "consume-first":
@@ -2040,6 +2364,10 @@ class AutoSwitchEngine:
                         ),
                     )
                 )
+                self._emit_switch_blocked(
+                    trigger, "no-qualifying-candidate", active_ref, usage.get(current),
+                    headroom.get(current), _candidate_readings(oauth_candidates, headroom),
+                )
                 return TickOutcome.BLOCKED
             self._blocked_wait_long = True
             earliest = self._earliest_recovery(usage)
@@ -2069,6 +2397,7 @@ class AutoSwitchEngine:
         )
         transient_failure = False
         systemic = ""
+        skipped: list[str] = []
         for num in ordered:
             email = self.switcher.account_email(num)
             if trigger == "consume-first":
@@ -2101,9 +2430,11 @@ class AutoSwitchEngine:
                 # account. Quarantine (auto-released once a re-add replaces
                 # the credential).
                 self._quarantine(num, email, "identity-conflict")
+                skipped.append(f"#{num} {status}")
                 continue
             if status == "invalid_grant":
                 self._quarantine(num, email, "invalid_grant")
+                skipped.append(f"#{num} {status}")
                 continue
             if status == "transient":
                 transient_failure = True
@@ -2123,6 +2454,7 @@ class AutoSwitchEngine:
                     systemic = status
                 continue
             if status in ("skip-live-session", "skip-live-login"):
+                skipped.append(f"#{num} {status}")
                 continue
             outcome = self._perform(num, email, trigger, left_snapshot)
             if outcome is TickOutcome.SWITCHED:
@@ -2143,6 +2475,10 @@ class AutoSwitchEngine:
             )
             return TickOutcome.ERROR
         self._emit(NoSwitchEvent(reason="no-viable-target"))
+        self._emit_switch_blocked(
+            trigger, "no-viable-target", active_ref, usage.get(current), headroom.get(current),
+            skipped,
+        )
         return TickOutcome.BLOCKED
 
     def _account_slot(self, value: str | None, key: str) -> str | None:
@@ -3504,22 +3840,63 @@ class AutoSwitchEngine:
             for num, value in usage.items()
         }
 
-    def _below_threshold_event(self, usage_value, absolute_headroom: float) -> NoSwitchEvent:
-        """``"50% < 90%"`` when gates share one threshold (the historical
-        text); otherwise the tightest gate, ``"Fable 35% < 40%"``."""
+    def _binding_gate(
+        self, usage_value, absolute_headroom: float | None
+    ) -> tuple[str, float | None, float]:
+        """``(window, used, gate)`` of the gate nearest to (or past) its
+        line: ``("", used, threshold)`` when gates share one threshold,
+        otherwise the tightest window, ``("Fable", 35.0, 40.0)``."""
         gates = self._active_gates()
+        used = None if absolute_headroom is None else 100.0 - absolute_headroom
         if not gates.overrides:
-            return NoSwitchEvent.below_threshold("", 100.0 - absolute_headroom, gates.default)
+            return "", used, gates.default
         windows = oauth.relevant_windows(
             usage_value if isinstance(usage_value, dict) else None,
             self._models,
             self._windows,
         )
+        if not windows:
+            return "", used, gates.default
         label, pct, _resets_at = min(
             windows,
             key=lambda w: (gates.for_label(w[0]) - w[1], -w[1]),
         )
-        return NoSwitchEvent.below_threshold(label, pct, gates.for_label(label))
+        return label, pct, gates.for_label(label)
+
+    def _below_threshold_event(self, usage_value, absolute_headroom: float) -> NoSwitchEvent:
+        """``"50% < 90%"`` when gates share one threshold (the historical
+        text); otherwise the tightest gate, ``"Fable 35% < 40%"``."""
+        label, used, gate = self._binding_gate(usage_value, absolute_headroom)
+        return NoSwitchEvent.below_threshold(label, used, gate)
+
+    def _emit_switch_blocked(
+        self,
+        trigger: str,
+        reason: str,
+        active_ref: dict,
+        usage_value,
+        absolute_headroom: float | None,
+        candidates: list[str],
+    ) -> None:
+        """Alert that the active account is over its line with nowhere to go.
+
+        Only for a tick that set out to leave because a gate tripped
+        (``proactive``/``at-limit``): a below-threshold consume-first nudge
+        or a failover has nothing spent to warn about.
+        """
+        if trigger not in ("proactive", "at-limit"):
+            return
+        label, used, gate = self._binding_gate(usage_value, absolute_headroom)
+        self._emit(
+            SwitchBlockedEvent(
+                active=active_ref,
+                used_pct=used,
+                gate=label,
+                gate_pct=gate,
+                reason=reason,
+                candidates=candidates,
+            )
+        )
 
     def _clears_gates(
         self,

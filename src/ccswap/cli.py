@@ -11,6 +11,7 @@ import math
 import os
 import sys
 import threading
+from pathlib import Path
 
 import ccswap
 from ccswap import paths, printer
@@ -67,6 +68,7 @@ _SUBCOMMAND_FLAGS = {
     "disable": "--disable-account",
     "enable": "--enable-account",
     "relogin": "--relogin-account",
+    "login": "--login",
     "export": "--export",
     "import": "--import",
     "import-usage": "--import-usage",
@@ -152,6 +154,17 @@ Examples:
         help="Account to run (number or email). Omit to use the current "
         "directory's mapping (see `ccswap map`).",
     )
+    _add_session_options(parser)
+    args = parser.parse_args(head)
+
+    # The parser's --help belongs on stdout. Nothing printed after it does:
+    # see _run_launch.
+    with contextlib.redirect_stdout(sys.stderr):
+        _run_launch(args, tail)
+
+
+def _add_session_options(parser: argparse.ArgumentParser) -> None:
+    """Add the options `ccswap run` and `ccswap rc` share."""
     parser.add_argument(
         "--no-share",
         action="store_true",
@@ -187,16 +200,105 @@ Examples:
         ),
     )
     parser.add_argument(
+        "--auto-pick",
+        action="store_true",
+        help=(
+            "Pick the least-busy account with headroom under the autoswitch "
+            "threshold, ignoring directory mappings (overrides run.autoPick)"
+        ),
+    )
+    parser.add_argument(
+        "--fail-closed",
+        action="store_true",
+        help=(
+            "Exit with status 3 instead of falling back to the default login "
+            "when no account has room (overrides run.failClosed)"
+        ),
+    )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Hide informational notices on stderr; warnings and errors still print",
+    )
+    parser.add_argument(
         "--debug",
         action="store_true",
         help="Enable debug logging",
     )
-    args = parser.parse_args(head)
 
-    # The parser's --help belongs on stdout. Nothing printed after it does:
-    # see _run_launch.
+
+_RC_DESCRIPTION = """\
+[EXPERIMENTAL] Start Claude Code Remote Control as a stored account: short
+for `ccswap run NUM|EMAIL -- remote-control`, with the launch rules of
+`ccswap run`. `rc` and `remote-control` are one command.
+
+  NUM|EMAIL   Account (number or email). Omit to use the current directory's
+              mapping (see `ccswap map`).
+  NAME        Session name, as claude.ai/code shows it. A single argument is
+              always the account: with the mapping, use -n.
+
+An option not listed below goes to `claude remote-control` as typed, with the
+arguments after it, so the account and the name come first. `--debug` is
+ccswap's own: claude's is `-d`, or goes after `--`.
+
+Examples:
+  ccswap rc 2 laptop
+  ccswap rc -n laptop -w -c
+  ccswap rc 2 --capacity 4
+"""
+
+
+def _rc_command(verb: str, argv: list[str]) -> None:
+    """Handle `ccswap rc [NUM|EMAIL] [NAME] [options] [-- <claude args>]`.
+
+    `ccswap run` with ``remote-control`` in front of the forwarded arguments,
+    under either spelling (``verb``). No positional and no abbreviation in
+    the parser, on purpose: what it does not know is forwarded to claude, and
+    a positional would take the value of a claude option (``--spawn
+    worktree``) for the account or the name.
+    """
+    split = argv.index("--") if "--" in argv else len(argv)
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} {verb}",
+        usage="%(prog)s [NUM|EMAIL] [NAME] [options] [claude options] [-- claude args]",
+        description=_RC_DESCRIPTION,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+    )
+    parser.add_argument("-n", "--name", metavar="NAME", help="Same as NAME")
+    parser.add_argument(
+        "-c", "--continue", dest="continue_last", action="store_true",
+        help="Reattach to the session last recorded for this directory",
+    )
+    parser.add_argument(
+        "-w", "--worktree", action="store_true",
+        help="A git worktree per session started on demand (`--spawn worktree`)",
+    )
+    _add_session_options(parser)
+    args, rest = parser.parse_known_args(argv[:split])
+
+    # In front of the first forwarded option: the account, then the name.
+    first_option = next(
+        (index for index, arg in enumerate(rest) if arg.startswith("-")), len(rest)
+    )
+    positionals, forwarded = rest[:first_option], rest[first_option:]
+    if len(positionals) > 2:
+        parser.error(f"unexpected argument: {positionals[2]}")
+    if len(positionals) == 2 and args.name is not None:
+        parser.error("the name is given twice: as NAME and with -n/--name")
+    args.account = positionals[0] if positionals else None
+    name = positionals[1] if len(positionals) == 2 else args.name
+
+    claude_args = ["remote-control"]
+    if name is not None:
+        claude_args += ["--name", name]
+    if args.continue_last:
+        claude_args.append("--continue")
+    if args.worktree:
+        claude_args += ["--spawn", "worktree"]
+    # Stdout is claude's here as well: see _run_launch.
     with contextlib.redirect_stdout(sys.stderr):
-        _run_launch(args, tail)
+        _run_launch(args, [*claude_args, *forwarded, *argv[split + 1 :]])
 
 
 def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
@@ -221,6 +323,15 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
         from ccswap.settings import load_run_settings
 
         manager = SessionManager(switcher)
+        run_cfg = load_run_settings(switcher.backup_dir)
+        fail_closed = args.fail_closed or run_cfg.fail_closed
+        want_auto_pick = args.auto_pick or run_cfg.auto_pick or fail_closed
+
+        # Pure metadata invocations (`--version`, `--help`) never consume quota
+        # and must keep working even when all accounts are exhausted.
+        if tail in (["--version"], ["-v"], ["--help"], ["-h"]):
+            manager.exec_default(tail)
+            return  # only reachable in tests
 
         if args.account is not None:
             _refuse_session_in_file_backend(switcher)
@@ -230,12 +341,19 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
                 share=not args.no_share,
                 share_history=args.share_history,
                 require_session=args.require_session,
+                quiet=args.quiet,
             )
             return  # only reachable in tests where exec/exit is mocked
 
-        # No account given: resolve from the current directory's mapping.
-        slot, email = switcher.slot_for_directory(os.getcwd())
-        if slot is not None:
+        # No account given: resolve from the current directory's mapping unless
+        # --auto-pick was explicitly requested on the command line.
+        # The mapping names an account; the slot is only where it sat a
+        # moment ago, so the identity goes along and run refuses another one.
+        slot, email, org_uuid = (
+            (None, None, "") if args.auto_pick
+            else switcher.account_for_directory(os.getcwd())
+        )
+        if slot is not None and email is not None:
             _refuse_session_in_file_backend(switcher)
             manager.run(
                 slot,
@@ -243,36 +361,57 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
                 share=not args.no_share,
                 share_history=args.share_history,
                 require_session=args.require_session,
+                quiet=args.quiet,
+                expected_identity=(email, org_uuid),
             )
             return  # only reachable in tests
         if email is not None:
+            if fail_closed:
+                error(
+                    f"ccswap run: mapped account {email} no longer exists; "
+                    "refusing to fall back to the default login (--fail-closed)."
+                )
+                sys.exit(3)
             warning(
                 f"Mapped account {email} no longer exists — "
                 "launching the default account."
             )
-        elif load_run_settings(switcher.backup_dir).auto_pick:
+        elif want_auto_pick:
             try:
-                picked = auto_pick_slot(switcher, args.require_session)
+                picked = auto_pick_slot(
+                    switcher,
+                    args.require_session,
+                    record_lease=True,
+                    fail_closed=fail_closed,
+                )
             except Exception as exc:  # a launch must not fail on the picker
                 logging.getLogger(__name__).debug("auto-pick failed", exc_info=True)
+                if fail_closed:
+                    error(
+                        f"ccswap run: could not pick an account ({exc}); "
+                        "refusing to fall back to the default login (--fail-closed)."
+                    )
+                    sys.exit(3)
                 if args.require_session:
                     raise ClaudeSwitchError(
                         f"--require-session: could not pick an account ({exc}); "
                         "refusing to run plain claude on the default login."
                     ) from exc
-                print(dimmed(f"ccswap run: could not pick an account ({exc}) — launching the default account."))
+                if not args.quiet:
+                    print(dimmed(f"ccswap run: could not pick an account ({exc}) — launching the default account."))
                 manager.exec_default(tail)
                 return  # only reachable in tests
             if picked is not None:
                 num, pick_email, count, used = picked
-                mode = load_ui_settings(switcher.backup_dir).effective_quota_display
-                quota = mode.label(used) if used is not None else "usage unknown"
-                print(
-                    dimmed(
-                        f"ccswap run: picked account {num} ({pick_email}), "
-                        f"{count} live session{'' if count == 1 else 's'}, {quota}"
+                if not args.quiet:
+                    mode = load_ui_settings(switcher.backup_dir).effective_quota_display
+                    quota = mode.label(used) if used is not None else "usage unknown"
+                    print(
+                        dimmed(
+                            f"ccswap run: picked account {num} ({pick_email}), "
+                            f"{count} live session{'' if count == 1 else 's'}, {quota}"
+                        )
                     )
-                )
                 _refuse_session_in_file_backend(switcher)
                 manager.run(
                     num,
@@ -280,27 +419,36 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
                     share=not args.no_share,
                     share_history=args.share_history,
                     require_session=args.require_session,
+                    quiet=args.quiet,
                 )
                 return  # only reachable in tests
+            if fail_closed:
+                error(
+                    "ccswap run: no account has room under the autoswitch "
+                    "threshold; refusing to launch (--fail-closed)."
+                )
+                sys.exit(3)
             if args.require_session:
                 raise ClaudeSwitchError(
                     "--require-session: no other account has room under the "
                     "autoswitch threshold; refusing to run plain claude on the "
                     "default login."
                 )
-            print(
-                dimmed(
-                    "ccswap run: no account has room under the autoswitch "
-                    "threshold — launching the default account."
+            if not args.quiet:
+                print(
+                    dimmed(
+                        "ccswap run: no account has room under the autoswitch "
+                        "threshold — launching the default account."
+                    )
                 )
-            )
         else:
-            print(
-                dimmed(
-                    f"No account mapped for {os.getcwd()} — "
-                    "launching the default account."
+            if not args.quiet:
+                print(
+                    dimmed(
+                        f"No account mapped for {os.getcwd()} — "
+                        "launching the default account."
+                    )
                 )
-            )
         manager.exec_default(tail)
     except ClaudeSwitchError as e:
         error(f"Error: {e}")
@@ -881,6 +1029,164 @@ def _hub_service(args) -> int:
         return 1
 
 
+def _guard_command(argv: list[str]) -> None:
+    """Handle ``ccswap guard serve|status|install|uninstall``."""
+    from ccswap import guard
+    from ccswap.settings import load_guard_settings
+
+    cfg = load_guard_settings(paths.get_backup_root())
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} guard",
+        description=(
+            "Run a local loopback ANTHROPIC_BASE_URL proxy that streams "
+            "Claude Code requests to Anthropic and blocks paid extra usage "
+            "with a synthetic HTTP 429 once standard quota is exhausted."
+        ),
+    )
+    commands = parser.add_subparsers(dest="action", required=True)
+    serve = commands.add_parser("serve", help="run the loopback guard proxy")
+    serve.add_argument("--host", default=guard.DEFAULT_HOST)
+    serve.add_argument("--port", type=int, default=cfg.port)
+    serve.add_argument("--debug", action="store_true")
+    install = commands.add_parser("install", help="run the guard proxy at login as a launchd service (macOS)")
+    install.add_argument("--host", default=guard.DEFAULT_HOST)
+    install.add_argument("--port", type=int, default=cfg.port)
+    commands.add_parser("uninstall", help="stop and remove the guard service")
+    status = commands.add_parser("status", help="show guard service and live proxy status")
+    status.add_argument("--host", default=guard.DEFAULT_HOST)
+    status.add_argument("--port", type=int, default=cfg.port)
+    status.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+
+    if args.action in ("install", "uninstall", "status"):
+        sys.exit(_guard_service(args))
+
+    if not guard.is_loopback(args.host):
+        error(
+            f"Error: ccswap guard refuses to bind to non-loopback address {args.host!r}. "
+            "Use 127.0.0.1 or ::1."
+        )
+        sys.exit(1)
+    try:
+        guard.check_no_conflicting_base_url(args.host, args.port)
+    except ValueError as exc:
+        error(f"Error: {exc}")
+        sys.exit(1)
+    url = guard.format_url(args.host, args.port)
+    print(
+        f"ccswap guard on {url} "
+        f"(blockExtraUsage={cfg.block_extra_usage}, threshold={cfg.block_threshold:.0f}%)",
+        file=sys.stderr,
+    )
+    try:
+        guard.serve(args.host, args.port, debug=args.debug)
+    except ValueError as exc:
+        error(f"Error: {exc}")
+        sys.exit(1)
+    except OSError as exc:
+        error(
+            f"Error: cannot listen on {guard.format_host_port(args.host, args.port)}: "
+            f"{exc.strerror or exc}"
+        )
+        sys.exit(1)
+    except KeyboardInterrupt:
+        pass
+
+
+def _print_guard_coverage(coverage: dict, url: str) -> None:
+    """Print whether Claude Code is routed through the guard, and uncovered launchd jobs."""
+    routing = coverage.get("routing")
+    if routing == "routed":
+        print(f"  coverage: routed through the guard ({coverage.get('source')})")
+    elif routing == "conflict":
+        print(
+            f"  coverage: conflict, {coverage.get('source')} points at "
+            f"{coverage.get('baseUrl')}, not this guard"
+        )
+    else:
+        print(
+            f"  coverage: not routed; add \"env\": {{\"ANTHROPIC_BASE_URL\": \"{url}\"}} "
+            f"to {coverage.get('settingsPath')}"
+        )
+    if coverage.get("shellOverride"):
+        print(f"  shell: ANTHROPIC_BASE_URL={coverage['shellOverride']} is set in this shell, not the guard")
+    for agent in coverage.get("launchAgents") or []:
+        if agent.get("noAutoPick"):
+            print(f"  launchd: {agent['label']} starts Claude Code without account auto-pick ({agent['plist']})")
+        if agent.get("bypass"):
+            print(f"  launchd: {agent['label']} bypasses the guard: {agent['bypass']} ({agent['plist']})")
+
+
+def _guard_service(args) -> int:
+    from ccswap import guard, launch_agent
+
+    label = launch_agent.GUARD_LABEL
+    try:
+        if args.action == "install":
+            if not guard.is_loopback(args.host):
+                raise ClaudeSwitchError(
+                    f"ccswap guard refuses to bind to non-loopback address {args.host!r}."
+                )
+            try:
+                guard.check_no_conflicting_base_url(args.host, args.port)
+            except ValueError as exc:
+                raise ClaudeSwitchError(str(exc)) from exc
+            result = launch_agent.install(
+                label=label, extra_args=("--host", args.host, "--port", str(args.port))
+            )
+            url = guard.format_url(args.host, args.port)
+            print(f"Guard service installed ({result['label']}) on {url}.")
+            print(f"  plist: {result['plist']}")
+            print(f"  logs:  {result['stderr_log']}")
+            print(dimmed(
+                f"Point Claude Code at ANTHROPIC_BASE_URL={url}."
+            ))
+            return 0
+        if args.action == "uninstall":
+            result = launch_agent.uninstall(label=label)
+            removed = result["was_loaded"] or result["removed_plist"]
+            print("Guard service removed." if removed else "Guard service was not installed.")
+            return 0
+        url = guard.format_url(args.host, args.port)
+        health = guard.health_check(args.host, args.port)
+        coverage = guard.coverage_report(args.host, args.port)
+        if getattr(args, "json", False):
+            svc = launch_agent.status(label=label) if sys.platform == "darwin" else None
+            print(json.dumps({
+                "url": url,
+                "healthy": health is not None,
+                "health": health,
+                "service": svc,
+                "coverage": coverage,
+            }, indent=2))
+            return 0 if health is not None else 1
+        code = 0
+        if sys.platform == "darwin":
+            code = _print_service_status(launch_agent.status(label=label), "Guard", "guard install")
+        if health is not None:
+            tripped = len(health.get("trippedAccounts") or health.get("trippedTokens") or {})
+            threshold = health.get("blockThreshold")
+            threshold_part = (
+                f", threshold={threshold:g}%"
+                if isinstance(threshold, (int, float)) and not isinstance(threshold, bool)
+                else ""
+            )
+            print(
+                f"  proxy: {url} "
+                f"(forwarded={health.get('forwardedRequests', 0)}, "
+                f"blocked={health.get('blockedRequests', 0)}, "
+                f"tripped_accounts={tripped}{threshold_part})"
+            )
+            _print_guard_coverage(coverage, url)
+            return 0
+        print(dimmed(f"  proxy: not responding at {url}"))
+        _print_guard_coverage(coverage, url)
+        return code if code != 0 else 1
+    except ClaudeSwitchError as exc:
+        error(f"Error: {exc}")
+        return 1
+
+
 def _new_provider(spec, debug: bool = False):
     return spec.factory(debug=debug)
 
@@ -892,6 +1198,172 @@ def _print_provider_list(switcher, json_output: bool = False, sort: str | None =
         print(json.dumps(switcher.list_payload(sort), indent=2))
 
 
+def _exec_agy(tail: list[str], env_updates: dict[str, str]) -> None:
+    """Replace this process with ``agy`` (or run as a child on Windows)."""
+    from ccswap.agy import resolve_cli
+
+    binary = resolve_cli()
+    env = dict(os.environ)
+    env.update(env_updates)
+    if sys.platform == "win32":
+        from ccswap import spawn
+
+        result = spawn.run([binary, *tail], env=env)
+        sys.exit(result.returncode)
+    os.execvpe(binary, [binary, *tail], env)
+
+
+def _agy_run_command(argv: list[str]) -> None:
+    """Handle ``ccswap agy run [NUM|EMAIL] [flags] [-- <agy args>]``."""
+    if "--" in argv:
+        split = argv.index("--")
+        head, tail = list(argv[:split]), list(argv[split + 1 :])
+    else:
+        head, tail = list(argv), []
+    # Strip the leading 'run' verb token while keeping any options around it.
+    for idx, token in enumerate(head):
+        if token == "run":
+            head.pop(idx)
+            break
+
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} agy run",
+        description=(
+            "Launch Antigravity CLI ('agy') with an isolated per-account token "
+            "profile while preserving shared conversation state. Without "
+            "--gemini-dir, agy runs with HOME pointed at a per-account stage "
+            "under ~/.claude-swap-backup/agy/sessions whose top-level entries "
+            "link back to the real home (except .gemini), and SSH_TTY is set "
+            "for the session."
+        ),
+    )
+    parser.add_argument(
+        "account",
+        nargs="?",
+        metavar="NUM|EMAIL",
+        help="Saved Antigravity account to run (number or email).",
+    )
+    parser.add_argument(
+        "--auto-pick",
+        action="store_true",
+        help=(
+            "Pick the Antigravity account with the lowest usage under the autoswitch "
+            "threshold, spreading launches made within 15s of each other."
+        ),
+    )
+    parser.add_argument(
+        "--fail-closed",
+        action="store_true",
+        help=(
+            "Implies --auto-pick; exit with status 3 instead of launching plain agy "
+            "when no account has room."
+        ),
+    )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress informational notices on stderr before exec'ing agy.",
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Enable debug logging",
+    )
+    args = parser.parse_args(head)
+
+    with contextlib.redirect_stdout(sys.stderr):
+        _agy_run_launch(args, tail)
+
+
+def _agy_run_launch(args: argparse.Namespace, tail: list[str]) -> None:
+    """Resolve an Antigravity account, stage its isolated directory, and exec agy."""
+    try:
+        from ccswap.agy import AgyAccountSwitcher, AgyError
+        from ccswap.codex_autoswitch import _codex_gates
+        from ccswap.settings import load_guard_settings, load_run_settings, load_settings
+
+        if tail in (["--version"], ["-v"], ["--help"], ["-h"]):
+            _exec_agy(tail, {})
+            return
+
+        provider = AgyAccountSwitcher(debug=args.debug)
+        backup_root = paths.get_backup_root()
+        run_cfg = load_run_settings(backup_root)
+        settings = load_settings(backup_root)
+        fail_closed = args.fail_closed or run_cfg.fail_closed
+        # Like `ccswap run`: fail-closed must pick or exit 3, never fall back to plain agy.
+        want_auto_pick = args.auto_pick or run_cfg.auto_pick or fail_closed
+
+        num: str | None = None
+        if args.account is not None:
+            data = provider._roster()
+            num = provider._resolve(args.account, data)
+        elif want_auto_pick:
+            hard_ceiling = (
+                load_guard_settings(backup_root).block_threshold if fail_closed else None
+            )
+            picked = provider.auto_pick_account(
+                threshold=settings.threshold,
+                reserve_5h=run_cfg.reserve_percent_5h,
+                reserve_7d=run_cfg.reserve_percent_7d,
+                record_lease=True,
+                hard_ceiling=hard_ceiling,
+                gates=_codex_gates(settings, "agy"),
+                strategy=settings.strategy,
+            )
+            if picked is not None:
+                num, pick_email, count, used = picked
+                if not args.quiet:
+                    mode = load_ui_settings(backup_root).effective_quota_display
+                    quota = mode.label(used) if used is not None else "usage unknown"
+                    print(
+                        dimmed(
+                            f"ccswap agy run: picked account {num} ({pick_email}), "
+                            f"{count} other launch{'' if count == 1 else 'es'} in the last 15s, {quota}"
+                        )
+                    )
+            else:
+                if fail_closed:
+                    error(
+                        "ccswap agy run: no Antigravity account has room under the "
+                        "autoswitch threshold; refusing to launch (--fail-closed)."
+                    )
+                    sys.exit(3)
+                if not args.quiet:
+                    print(
+                        dimmed(
+                            "ccswap agy run: no Antigravity account has room — "
+                            "launching default agy."
+                        )
+                    )
+                _exec_agy(tail, {})
+                return
+        else:
+            # AGY keeps no activeAccountNumber in its roster: the active
+            # account is the saved one matching the native login.
+            data = provider._roster()
+            active = None
+            if data.get("accounts"):
+                try:
+                    login = provider._native()
+                except AgyError:
+                    login = None
+                active = provider._matching(data, login.credential) if login else None
+            if active is None:
+                _exec_agy(tail, {})
+                return
+            num = active
+
+        _, rewritten_tail, env_updates = provider.stage_session_dir(num, tail)
+        _exec_agy(rewritten_tail, env_updates)
+    except ClaudeSwitchError as exc:
+        error(f"Error: {exc}")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print(f"\n{dimmed('Operation cancelled')}")
+        sys.exit(130)
+
+
 def _provider_command(spec, argv: list[str]) -> None:
     """Handle ``ccswap <provider> <verb>`` for any registered provider.
 
@@ -900,6 +1372,9 @@ def _provider_command(spec, argv: list[str]) -> None:
     """
     if spec.cli is not None:
         spec.cli(argv)
+        return
+    if spec.id == "agy" and next((arg for arg in argv if not arg.startswith("-")), None) == "run":
+        _agy_run_command(argv)
         return
     caps = spec.capabilities
     parser = argparse.ArgumentParser(prog=f"{_prog_name()} {spec.id}")
@@ -972,6 +1447,8 @@ def _provider_command(spec, argv: list[str]) -> None:
 
 def _codex_command(argv: list[str]) -> None:
     """Handle ``cswap codex`` account management commands."""
+    from ccswap import codex_models
+
     is_run = next((arg for arg in argv if not arg.startswith("-")), None) == "run"
     parser_type = _CodexRunParser if is_run else argparse.ArgumentParser
     parser = parser_type(
@@ -983,6 +1460,7 @@ def _codex_command(argv: list[str]) -> None:
     )
     parser.add_argument("--debug", action="store_true", help="Enable debug logging")
     subcommands = parser.add_subparsers(dest="action", required=True)
+    codex_models.add_parser(subcommands)
     for name, help_text in (
         ("list", "List managed Codex accounts"),
         ("status", "Show active Codex account"),
@@ -990,6 +1468,30 @@ def _codex_command(argv: list[str]) -> None:
     ):
         command = subcommands.add_parser(name, help=help_text)
         command.add_argument("--json", action="store_true")
+    check = subcommands.add_parser(
+        "check",
+        help="Exit 0 if Codex may start without spending credits (75 refuse, 69 unknown)",
+        description=(
+            "Decide whether a Codex launch would run on plan quota. Exits 0 when "
+            "quota is left, 75 when the 5-hour or weekly window is at 98%% or the "
+            "plan allowance is used up (the launch would spend credits), and 69 "
+            "when there is no fresh reading. Launchers call this before Codex starts."
+        ),
+    )
+    check.add_argument("--json", action="store_true")
+    check.add_argument(
+        "--override", action="store_true",
+        help="Record a deliberate launch past a refusal (logs and notifies; the exit code is unchanged)",
+    )
+    bench = subcommands.add_parser(
+        "bench", help="Measure live Codex launches on the active account (uses quota)",
+        allow_abbrev=False,
+    )
+    bench.add_argument("--model", required=True)
+    bench.add_argument("--effort", required=True,
+                       choices=("minimal", "low", "medium", "high", "xhigh", "max", "ultra"))
+    bench.add_argument("--runs", type=int, choices=range(1, 13), default=1)
+    bench.add_argument("--parallel", type=int, choices=range(1, 5), default=1)
     run = subcommands.add_parser("run", help="Run Codex as a saved account", allow_abbrev=False)
     run.add_argument("account", nargs="?", metavar="NUM|EMAIL")
     run.add_argument("--require-session", action="store_true",
@@ -1056,6 +1558,10 @@ def _codex_command(argv: list[str]) -> None:
     if args.action == "redeem-reset" and args.json and not args.yes:
         parser.error("--json requires --yes")
 
+    if args.action == "model":
+        codex_models.execute(args, parser)
+        return
+
     try:
         if args.action == "run":
             from pathlib import Path
@@ -1067,7 +1573,27 @@ def _codex_command(argv: list[str]) -> None:
             sys.exit(run_session(switcher, args.account, require_session=args.require_session,
                                  shared=args.shared, codex_args=codex_args,
                                  env=os.environ, cwd=Path.cwd()))
+        if args.action == "bench":
+            from ccswap.codex_bench import run as run_bench
+            from ccswap.codex_session import refuse_inherited_home
+
+            refuse_inherited_home(os.environ)
+            sys.exit(run_bench(CodexAccountSwitcher(debug=args.debug), args))
         switcher = CodexAccountSwitcher(debug=args.debug)
+        if args.action == "check":
+            from ccswap import codex_gate
+            from ccswap.settings import load_settings
+
+            decision = codex_gate.check(switcher, load_settings(switcher.backup_dir))
+            if args.override and not decision.allowed:
+                codex_gate.record_override(switcher, decision)
+            if args.json:
+                print(json.dumps(decision.to_json()))
+            else:
+                verdict = "allowed" if decision.allowed else "refused"
+                print(f"Codex {verdict}: {decision.reason}",
+                      file=sys.stdout if decision.allowed else sys.stderr)
+            sys.exit(decision.code)
         if args.action == "list":
             switcher.list_accounts(json_output=args.json)
         elif args.action == "status":
@@ -1141,6 +1667,331 @@ def _codex_command(argv: list[str]) -> None:
             raise
         error("Cannot initialize the Codex run; no new session writer started.")
         sys.exit(1)
+
+
+class _OpenCodeUltraRunParser(argparse.ArgumentParser):
+    """Keep wrapper diagnostics on stderr so stdout stays clean for opencode."""
+
+    def _print_message(self, message, file=None) -> None:
+        super()._print_message(message, sys.stderr)
+
+
+def _read_json_input(file_path: str | None) -> object:
+    if file_path and file_path != "-":
+        try:
+            with open(file_path, encoding="utf-8") as fh:
+                raw = fh.read()
+        except OSError as exc:
+            raise ClaudeSwitchError(f"Cannot read JSON input file {file_path}: {exc}") from None
+    else:
+        raw = sys.stdin.read()
+    try:
+        return json.loads(raw)
+    except ValueError as exc:
+        raise ClaudeSwitchError(f"Invalid JSON input: {exc}") from None
+
+
+def _opencode_ultra_command(argv: list[str]) -> None:
+    """Handle ``ccswap opencode-ultra`` custody, metering, and isolated runner commands."""
+    from ccswap.opencode_ultra import OpenCodeUltraAccountSwitcher
+
+    is_run = next((arg for arg in argv if not arg.startswith("-")), None) == "run"
+    boundary = argv.index("--") if "--" in argv else len(argv)
+    parse_argv = argv[:boundary] if is_run else argv
+    opencode_args = argv[boundary + 1 :] if is_run else []
+
+    parser_cls = _OpenCodeUltraRunParser if is_run else argparse.ArgumentParser
+    parser = parser_cls(
+        prog=f"{_prog_name()} opencode-ultra",
+        description="Manage isolated per-account OpenCode Google AI Ultra accounts.",
+    )
+    parser.add_argument("--debug", action="store_true", help="Enable debug logging")
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    login = sub.add_parser("login", aliases=["add"], help="Enroll a personal @gmail.com Google AI Ultra account")
+    login.add_argument("--reauth", metavar="NUM|EMAIL", help="Re-authenticate an existing slot in place")
+    login.add_argument("--json", action="store_true")
+
+    for name, help_text in (
+        ("list", "List enrolled OpenCode Ultra accounts and 30d spend"),
+        ("status", "Show OpenCode Ultra pool and live session status"),
+        ("usage", "Show 30d spend and exhaustion status"),
+    ):
+        sub.add_parser(name, help=help_text).add_argument("--json", action="store_true")
+
+    run = sub.add_parser("run", help="Exec opencode under isolated XDG custody", allow_abbrev=False)
+    run.add_argument("account_pos", nargs="?", metavar="NUM|EMAIL")
+    run.add_argument("--account", dest="account_opt", metavar="NUM|EMAIL")
+    run.add_argument("--auto-pick", action="store_true")
+    run.add_argument("--strategy", choices=("lowest-spend", "sticky"), default="lowest-spend")
+    run.add_argument("--fail-closed", action="store_true")
+    run.add_argument("--quiet", action="store_true")
+    run.add_argument(
+        "--credit-key", metavar="ID", default=None, help="Run on a Gemini API credit key instead of an Ultra slot"
+    )
+    run.add_argument(
+        "--no-credit-fallback",
+        action="store_true",
+        help="Do not fall back to Gemini API credit keys when no Ultra slot is available",
+    )
+
+    keys = sub.add_parser("keys", help="Gemini API prepaid credit keys (fallback after Ultra slots)")
+    keys_sub = keys.add_subparsers(dest="keys_action", required=True)
+    keys_sub.add_parser("list", help="List credit keys, cycle spend, and status").add_argument(
+        "--json", action="store_true"
+    )
+    k_add = keys_sub.add_parser("add", help="Enroll a key from a key FILE (never a pasted value)")
+    k_add.add_argument("id", metavar="ID")
+    k_add.add_argument("--key-file", required=True, metavar="PATH")
+    # None means: keep the current value on --replace, else the default (day 1, $95, $100).
+    k_add.add_argument("--reset-day", type=int, default=None, help="Day the credits renew (default 1)")
+    k_add.add_argument("--ceiling", type=float, default=None, metavar="USD", help="Cycle spend ceiling (default 95)")
+    k_add.add_argument("--grant", type=float, default=None, metavar="USD", help="Monthly grant (default 100)")
+    k_add.add_argument("--replace", action="store_true", help="Rotate the key stored under ID")
+    k_add.add_argument("--json", action="store_true")
+    k_set = keys_sub.add_parser("set", help="Change a key's reset day, ceiling, or grant")
+    k_set.add_argument("id", metavar="ID")
+    k_set.add_argument("--reset-day", type=int, default=None)
+    k_set.add_argument("--ceiling", type=float, default=None, metavar="USD")
+    k_set.add_argument("--grant", type=float, default=None, metavar="USD")
+    k_probe = keys_sub.add_parser("probe", help="Probe keys (at most once per key every 6h)")
+    k_probe.add_argument("id", nargs="?", metavar="ID")
+    k_probe.add_argument("--force", action="store_true", help="Ignore the 6h rate limit for this key")
+    k_probe.add_argument("--json", action="store_true")
+    k_rec = keys_sub.add_parser("record-spend", help="Record spend made on a key outside ccswap")
+    k_rec.add_argument("id", metavar="ID")
+    k_rec.add_argument("--model", required=True)
+    k_rec.add_argument("--input", type=int, default=0)
+    k_rec.add_argument("--cached", type=int, default=0)
+    k_rec.add_argument("--output", type=int, default=0)
+    k_rec.add_argument("--cost", type=float, default=None, metavar="USD")
+    k_rec.add_argument("--entry-id", default=None)
+    k_rec.add_argument("--at", default=None, metavar="ISO")
+    k_rec.add_argument("--source", default="external")
+    k_mark = keys_sub.add_parser("record-status", help="Record Google's verdict for a key seen elsewhere")
+    k_mark.add_argument("id", metavar="ID")
+    k_mark.add_argument("kind", choices=("depleted", "free-tier", "ok"))
+    k_mark.add_argument("--at", default=None, metavar="ISO")
+    for verb in ("disable", "enable"):
+        keys_sub.add_parser(verb, help=f"{verb.capitalize()} a credit key for fallback").add_argument("id")
+    k_rm = keys_sub.add_parser("remove", help="Remove a key from custody (its ledger is kept)")
+    k_rm.add_argument("id", metavar="ID")
+    k_rm.add_argument("--yes", action="store_true")
+
+    sub.add_parser("export-cred", help="Export an idle slot's google-ai-plan credential JSON").add_argument(
+        "account", metavar="NUM|EMAIL"
+    )
+
+    reconcile = sub.add_parser(
+        "reconcile-cred", help="Three-way reconcile a shadow credential back into canonical custody"
+    )
+    reconcile.add_argument("account", metavar="NUM|EMAIL")
+    reconcile.add_argument("--file", metavar="PATH", help="Read JSON payload from file instead of stdin")
+
+    rec_usage = sub.add_parser(
+        "record-usage", help="Append externally captured session_message rows to usage-sidecar-<slot>.jsonl"
+    )
+    rec_usage.add_argument("account", metavar="NUM|EMAIL")
+    rec_usage.add_argument("--file", metavar="PATH", help="Read JSON array from file instead of stdin")
+
+    rec_402 = sub.add_parser("record-402", help="Record monthly HTTP 402 exhaustion for a slot")
+    rec_402.add_argument("account", metavar="NUM|EMAIL")
+    rec_402.add_argument("--resets-at", required=True, metavar="ISO")
+    rec_402.add_argument("--message", default=None)
+    rec_402.add_argument("--at", default=None, metavar="ISO")
+
+    rec_inel = sub.add_parser("record-ineligible", help="Mark a slot as pilot_expired / ineligible")
+    rec_inel.add_argument("account", metavar="NUM|EMAIL")
+    rec_inel.add_argument("--message", default=None)
+
+    clr_exh = sub.add_parser("clear-exhausted", help="Clear stored 402 exhaustion state for a slot")
+    clr_exh.add_argument("account", metavar="NUM|EMAIL")
+
+    standby = sub.add_parser("standby", help="Mark a slot as standby or list standby slots")
+    standby.add_argument("account", nargs="?", metavar="NUM|EMAIL")
+    standby.add_argument("--unset", action="store_true")
+
+    for verb, help_text in (
+        ("disable", "Disable a slot from auto-pick"),
+        ("enable", "Re-enable a disabled slot"),
+    ):
+        sub.add_parser(verb, help=help_text).add_argument("account", metavar="NUM|EMAIL")
+
+    remove = sub.add_parser("remove", help="Remove an enrolled OpenCode Ultra account")
+    remove.add_argument("account", metavar="NUM|EMAIL")
+    remove.add_argument("--yes", action="store_true")
+
+    doctor = sub.add_parser("doctor", help="Audit custody permissions, configs, client settings, and wrappers")
+    doctor.add_argument("--json", action="store_true")
+    doctor.add_argument(
+        "--client-settings",
+        metavar="PATH",
+        type=Path,
+        help="Also audit a client settings JSON file that lists providerInstances",
+    )
+
+    args = parser.parse_args(parse_argv)
+    if args.action == "standby" and args.unset and args.account is None:
+        parser.error("NUM|EMAIL is required with --unset")
+
+    switcher = OpenCodeUltraAccountSwitcher(debug=args.debug)
+    try:
+        if args.action == "run":
+            account = args.account_opt if args.account_opt is not None else args.account_pos
+            if account is not None and args.auto_pick:
+                parser.error("--account and --auto-pick cannot be combined")
+            switcher.exec_run(
+                opencode_args,
+                account=account,
+                auto_pick=args.auto_pick,
+                strategy=args.strategy,
+                fail_closed=args.fail_closed,
+                quiet=args.quiet,
+                credit_key=args.credit_key,
+                credit_fallback=not args.no_credit_fallback,
+            )
+            return
+        if args.action == "keys":
+            _opencode_ultra_keys(switcher, args)
+            return
+        if args.action in ("login", "add"):
+            result = switcher.login(reauth=args.reauth)
+            if args.json:
+                print(json.dumps(result, indent=2))
+            elif result.get("reauthenticated"):
+                print(f"Re-authenticated OpenCode Ultra account {result['number']}: {result['email']}")
+            else:
+                suffix = f" (exhausted until {result['resetsAt']})" if result.get("exhausted") else ""
+                print(f"Enrolled OpenCode Ultra account {result['number']}: {result['email']}{suffix}")
+        elif args.action == "list":
+            switcher.list_accounts(json_output=args.json)
+        elif args.action == "status":
+            switcher.status(json_output=args.json)
+        elif args.action == "usage":
+            switcher.usage_status(json_output=args.json)
+        elif args.action == "export-cred":
+            print(json.dumps(switcher.export_cred(args.account)))
+        elif args.action == "reconcile-cred":
+            payload = _read_json_input(args.file)
+            print(json.dumps(switcher.reconcile_cred(args.account, payload)))
+        elif args.action == "record-usage":
+            rows = _read_json_input(args.file)
+            print(json.dumps(switcher.record_usage(args.account, rows)))
+        elif args.action == "record-402":
+            state = switcher.record_402(
+                args.account, resets_at=args.resets_at, message=args.message, at_ts=args.at
+            )
+            print(json.dumps(state))
+        elif args.action == "record-ineligible":
+            state = switcher.record_ineligible(args.account, message=args.message)
+            print(json.dumps(state))
+        elif args.action == "clear-exhausted":
+            state = switcher.clear_exhausted(args.account)
+            print(json.dumps(state))
+        elif args.action == "standby":
+            _run_standby(switcher, "OpenCode Ultra", args.account, args.unset)
+        elif args.action in ("disable", "enable"):
+            switcher.set_account_disabled(args.account, args.action == "disable")
+        elif args.action == "remove":
+            switcher.remove_account(args.account, assume_yes=args.yes)
+        elif args.action == "doctor":
+            report = switcher.doctor(client_settings_path=args.client_settings)
+            if args.json:
+                print(json.dumps(report, indent=2))
+            else:
+                for chk in report["checks"]:
+                    mark = "OK" if chk["ok"] else "FAIL"
+                    print(f"[{mark}] {chk['name']}: {chk['detail']}")
+            if not report["ok"]:
+                sys.exit(1)
+    except ClaudeSwitchError as exc:
+        if args.action == "run" and getattr(args, "fail_closed", False):
+            print(f"ccswap opencode-ultra run: {exc}", file=sys.stderr)
+            sys.exit(3)
+        if getattr(args, "json", False):
+            print(json.dumps(error_envelope(exc)))
+        else:
+            error(f"Error: {exc}")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print(f"\n{dimmed('Operation cancelled')}", file=sys.stderr)
+        sys.exit(130)
+
+
+def _opencode_ultra_keys(switcher, args) -> None:
+    """``ccswap opencode-ultra keys ...``: Gemini API credit-key custody and ledgers."""
+    from pathlib import Path
+
+    from ccswap.gemini_credits import _parse_iso
+
+    pool = switcher.credit_keys
+    act = args.keys_action
+    as_json = getattr(args, "json", False)
+    if act == "list":
+        rows = pool.list_status()
+        if as_json:
+            print(json.dumps({"schemaVersion": 1, "creditKeys": rows}, indent=2))
+        elif not rows:
+            print("No Gemini API credit keys enrolled")
+        else:
+            switcher._print_credit_rows(rows)
+    elif act == "add":
+        result = pool.enroll(
+            args.id,
+            Path(args.key_file),
+            reset_day=args.reset_day,
+            ceiling_usd=args.ceiling,
+            grant_usd=args.grant,
+            replace=args.replace,
+        )
+        if as_json:
+            print(json.dumps(result, indent=2))
+        else:
+            verb = "Enrolled" if result["created"] else "Updated"
+            print(f"{verb} Gemini API credit key {result['id']} (#{result['number']})")
+    elif act == "set":
+        print(json.dumps(pool.update_settings(
+            args.id, reset_day=args.reset_day, ceiling_usd=args.ceiling, grant_usd=args.grant
+        )))
+    elif act == "probe":
+        ids = [pool.resolve(args.id)] if args.id else pool.ordered_ids()
+        results = [pool.probe(k, force=args.force) for k in ids]
+        if as_json:
+            print(json.dumps({"probes": results}, indent=2))
+        else:
+            for r in results:
+                if r.get("probed"):
+                    print(f"key {r['id']}: HTTP {r['httpStatus']} -> {r['result']}")
+                else:
+                    nxt = f", next {r['nextProbeAt']}" if r.get("nextProbeAt") else ""
+                    print(f"key {r['id']}: not probed ({r['reason']}{nxt})")
+    elif act == "record-spend":
+        print(json.dumps(pool.record_spend(
+            args.id,
+            model=args.model,
+            input_tokens=args.input,
+            cached_tokens=args.cached,
+            output_tokens=args.output,
+            cost_usd=args.cost,
+            entry_id=args.entry_id,
+            at=args.at,
+            source=args.source,
+        )))
+    elif act == "record-status":
+        at = _parse_iso(args.at) if args.at else None
+        if args.at and at is None:
+            raise ClaudeSwitchError(f"Invalid --at timestamp: {args.at!r}")
+        state = pool.mark(args.id, args.kind, at=at)
+        print(json.dumps({"id": pool.resolve(args.id), **state}))
+    elif act in ("disable", "enable"):
+        row = pool.update_settings(args.id, disabled=act == "disable")
+        print(f"{'Disabled' if act == 'disable' else 'Enabled'} Gemini API credit key {row['id']}")
+    elif act == "remove":
+        key_id = pool.resolve(args.id)
+        if not args.yes and input(f"Remove Gemini API credit key {key_id}? [y/N] ").lower() != "y":
+            return
+        pool.remove(key_id)
+        print(f"Removed Gemini API credit key {key_id} (spend ledger kept)")
 
 
 def _list_dispatch(claude_switcher: "ClaudeAccountSwitcher", args) -> dict | None:
@@ -1248,8 +2099,8 @@ def _emit_line(line: str) -> None:
         sys.stdout.flush()
 
 
-# How long shutdown waits quietly before saying it is waiting on Antigravity.
-_AGY_STOP_GRACE_S = 0.5
+# How long shutdown waits quietly before saying it is waiting on a side engine.
+_SIDE_STOP_GRACE_S = 0.5
 
 
 def _claim_or_exit(engine, json_output: bool) -> None:
@@ -1267,46 +2118,48 @@ def _claim_or_exit(engine, json_output: bool) -> None:
         sys.exit(0)
 
 
-def _claimed(agy_engine) -> bool:
-    """Whether the Antigravity engine got its lock; a busy one is reported
-    and skipped, so Claude switching keeps running."""
+def _claimed(side_engine) -> bool:
+    """Whether a side engine (Antigravity, Codex) got its lock; a busy one
+    is reported and skipped, so Claude switching keeps running."""
     from ccswap.autoswitch import ErrorEvent
 
     try:
-        agy_engine.claim()
+        side_engine.claim()
     except LockError as e:
-        agy_engine.on_event(ErrorEvent(message=str(e), transient=False))
+        side_engine.on_event(ErrorEvent(message=str(e), transient=False))
         return False
     return True
 
 
-def _run_agy_loop(agy_engine) -> None:
-    """The Antigravity loop in its thread (see :func:`_claimed`)."""
-    if _claimed(agy_engine):
-        agy_engine.run_loop()
+def _run_side_loop(side_engine) -> None:
+    """A side engine's loop in its thread (see :func:`_claimed`)."""
+    if _claimed(side_engine):
+        side_engine.run_loop()
 
 
-def _stop_agy_thread(agy_engine, agy_thread, json_output: bool = False) -> None:
-    """Stop the Antigravity loop and wait for its in-flight tick.
+def _stop_side_thread(
+    side_engine, side_thread, json_output: bool = False, label: str = "Antigravity"
+) -> None:
+    """Stop a side engine's loop and wait for its in-flight tick.
 
     A tick can be mid-way through `switch_to` moving the native login, or
-    holding the Antigravity lock for a `/usage` read. Exiting under it would
+    holding the provider lock for a `/usage` read. Exiting under it would
     kill that work at an arbitrary point, so shutdown waits for the tick to
     return. run_loop checks the stop flag before every tick, so the join ends
     as soon as the current tick does.
     """
-    if agy_thread is None:
+    if side_thread is None:
         return
-    agy_engine.stop()
-    agy_thread.join(timeout=_AGY_STOP_GRACE_S)
-    if agy_thread.is_alive():
+    side_engine.stop()
+    side_thread.join(timeout=_SIDE_STOP_GRACE_S)
+    if side_thread.is_alive():
         # A /usage read can take up to a minute; say so instead of looking hung.
-        note = dimmed("Waiting for the Antigravity check to finish. Ctrl-C again quits now.")
+        note = dimmed(f"Waiting for the {label} check to finish. Ctrl-C again quits now.")
         if json_output:
             print(note, file=sys.stderr, flush=True)
         else:
             _emit_line(note)
-        agy_thread.join()
+        side_thread.join()
 
 
 def _auto_command(argv: list[str]) -> None:
@@ -1346,6 +2199,7 @@ Examples:
   ccswap auto --once; echo $?       # single tick, outcome in exit code
   ccswap auto --dry-run             # log decisions, never actually switch
   ccswap auto --antigravity         # also switch the shared Antigravity login
+  ccswap auto --codex               # also switch Codex and alert on credit spend
   ccswap auto --install-service     # run at every login via launchd (macOS)
 
 Defaults live in settings.json in the backup root; flags override them.
@@ -1455,6 +2309,16 @@ Defaults live in settings.json in the backup root; flags override them.
         ),
     )
     parser.add_argument(
+        "--codex",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Also run Codex auto-switching, keep its usage readings fresh for "
+            "`ccswap codex check`, and alert when Codex spends credits "
+            "(default: autoswitch.codex, off)"
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Evaluate and report, but never switch or write state",
@@ -1547,18 +2411,42 @@ Defaults live in settings.json in the backup root; flags override them.
                 dry_run=args.dry_run,
             )
 
+        codex_engine = None
+        if settings.codex_auto:
+            from ccswap.codex import CodexAccountSwitcher
+            from ccswap.codex_autoswitch import CodexAutoSwitchEngine
+
+            codex_engine = CodexAutoSwitchEngine(
+                CodexAccountSwitcher(debug=args.debug),
+                settings,
+                (lambda event: jsonl_emit(event, "codex"))
+                if args.json
+                else (lambda event: human_emit(event, "Codex: ")),
+                dry_run=args.dry_run,
+            )
+        # (engine, thread name, label) for each engine beside Claude's.
+        side_engines = [
+            (side, name, label)
+            for side, name, label in (
+                (agy_engine, "ccswap-agy-auto", "Antigravity"),
+                (codex_engine, "ccswap-codex-auto", "Codex"),
+            )
+            if side is not None
+        ]
+
         _claim_or_exit(engine, args.json)
         if args.once:
             outcome = engine.tick()
-            if agy_engine is not None and _claimed(agy_engine):
-                agy_engine.tick()  # the exit code stays Claude's outcome
+            for side, _name, _label in side_engines:
+                if _claimed(side):
+                    side.tick()  # the exit code stays Claude's outcome
             sys.exit(outcome.value)
 
         # Loop mode: SIGTERM (systemd stop) exits the loop cleanly.
         def stop(*_) -> None:
             engine.stop()
-            if agy_engine is not None:
-                agy_engine.stop()
+            for side, _name, _label in side_engines:
+                side.stop()
 
         signal.signal(signal.SIGTERM, stop)
         if not args.json:
@@ -1568,23 +2456,39 @@ Defaults live in settings.json in the backup root; flags override them.
                     f"every {settings.interval_seconds:.0f}s"
                     f"{_gate_banner(settings)}"
                     f"{', Antigravity on' if agy_engine is not None else ''}"
+                    f"{', Codex on' if codex_engine is not None else ''}"
                     f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
                 )
             )
-        agy_thread = None
-        if agy_engine is not None:
-            # Its own thread: an Antigravity usage read can hold the
-            # Antigravity lock for up to a minute and must not delay Claude.
+            from ccswap.claude_integration import account_dialog_hint_due
+
+            if not args.dry_run and account_dialog_hint_due(switcher.backup_dir):
+                print(
+                    muted(
+                        "Claude Code may pause open sessions after an account "
+                        "switch. To let them carry on, run `ccswap config set "
+                        "claude.disableAccountDialog true` (false hides this note)."
+                    ),
+                    file=sys.stderr,
+                )
+        side_threads = []
+        for side, name, label in side_engines:
+            # Its own thread: an Antigravity or Codex usage read can hold its
+            # provider lock for up to a minute and must not delay Claude.
             # Carry this invocation's quota direction into its output.
-            agy_thread = threading.Thread(
-                target=contextvars.copy_context().run, args=(_run_agy_loop, agy_engine),
-                name="ccswap-agy-auto", daemon=True,
+            thread = threading.Thread(
+                target=contextvars.copy_context().run, args=(_run_side_loop, side),
+                name=name, daemon=True,
             )
-            agy_thread.start()
+            thread.start()
+            side_threads.append((side, thread, label))
         try:
             code = engine.run_loop()
         finally:
-            _stop_agy_thread(agy_engine, agy_thread, args.json)
+            for side, thread, label in side_threads:
+                side.stop()  # stop every loop first so the waits overlap
+            for side, thread, label in side_threads:
+                _stop_side_thread(side, thread, args.json, label)
         sys.exit(code)
     except ClaudeSwitchError as e:
         if args.json:
@@ -2068,8 +2972,14 @@ def _main(argv: list[str]) -> None:
     if argv and argv[0] == "run":
         _run_command(argv[1:])
         return  # only reachable in tests where exec/exit is mocked
+    if argv and argv[0] in ("rc", "remote-control"):
+        _rc_command(argv[0], argv[1:])
+        return  # only reachable in tests where exec/exit is mocked
     if argv and argv[0] == "hub":
         _hub_command(argv[1:])
+        return
+    if argv and argv[0] == "guard":
+        _guard_command(argv[1:])
         return
     if argv and argv[0] == "auto":
         _auto_command(argv[1:])
@@ -2129,6 +3039,7 @@ Commands:
   %(prog)s add                        add the current account
   %(prog)s add-token [TOKEN|-]        register a setup-token or API key
   %(prog)s remove <num|email>         remove an account
+  %(prog)s login                      sign in to an account and save it, without switching
   %(prog)s relogin <num|email>        renew a saved account's login without switching
   %(prog)s disable <num|email>        hold an account out of auto-rotation
   %(prog)s enable <num|email>         return a disabled account to rotation
@@ -2137,6 +3048,7 @@ Commands:
   %(prog)s standby                    list standby accounts
   %(prog)s run <num|email> [-- ...]   run as an account, this terminal only
   %(prog)s run                        run the current dir's mapped account
+  %(prog)s rc <num|email> [name]      Remote Control as an account
   %(prog)s map <num|email> [path]     map a directory to an account
   %(prog)s map 4,1 [path]             prefer 4, fall back to 1 (--add appends)
   %(prog)s map                        list directory mappings
@@ -2150,6 +3062,8 @@ Commands:
   %(prog)s agy <command>              manage Antigravity accounts
   %(prog)s auto                       auto-switch when nearing rate limits
   %(prog)s hub install | serve | key  serve usage to T3 Code as a CLIProxyAPI hub
+  %(prog)s guard serve | install      block paid extra usage via a loopback proxy
+  %(prog)s guard status               show whether the guard proxy is up
   %(prog)s config [set KEY VALUE]     show or change settings (settings.json)
   %(prog)s history [--days N]         weekly usage over time and when it runs out
   %(prog)s unclaimed [--purge ID]     list or drop stashed credential entries
@@ -2176,11 +3090,13 @@ Flags combine with subcommands:
   %(prog)s switch --strategy consume-first  # use the soonest-resetting weekly quota first
   %(prog)s switch user@example.com
   %(prog)s list --token-status
+  %(prog)s list --usable-first               # who can be used now, then who frees up next
   %(prog)s list --json
   %(prog)s import-usage usage.json --hold 600  # adopt another machine's list --json
   %(prog)s add --slot 3                      # add to a specific slot
   %(prog)s add-token sk-ant-oat01-... --email me@example.com
   %(prog)s run 2 -- --resume                 # forward args after '--' to claude
+  %(prog)s rc 2 laptop                       # Remote Control as account 2, session named laptop
   %(prog)s auto --once                       # single auto-switch tick (cron-friendly)
   %(prog)s config set autoswitch.threshold 80
   %(prog)s codex switch 2                    # switch the file-backed Codex login
@@ -2235,6 +3151,14 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         ),
     )
     parser.add_argument(
+        "--usable-first",
+        action="store_true",
+        help=(
+            "With 'list': accounts usable now first, then those at a limit by "
+            "when it resets, then those with no reading"
+        ),
+    )
+    parser.add_argument(
         "--strategy",
         choices=["best", "next-available", "consume-first"],
         metavar="{best,next-available,consume-first}",
@@ -2279,7 +3203,15 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     parser.add_argument(
         "--alias",
         metavar="NAME",
-        help="Set a short display alias for the account (use with 'add')",
+        help="Set a short display alias for the account (use with 'add' or 'login')",
+    )
+    parser.add_argument(
+        "--browser",
+        action="store_true",
+        help=(
+            "With 'login': let Claude Code open the default browser, which "
+            "signs in the account that browser already holds"
+        ),
     )
     parser.add_argument(
         "--no-mouse",
@@ -2372,6 +3304,11 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         help=argparse.SUPPRESS,
     )
     group.add_argument(
+        "--login",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    group.add_argument(
         "--list",
         action="store_true",
         help=argparse.SUPPRESS,
@@ -2460,6 +3397,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         or args.disable_account is not None
         or args.enable_account is not None
         or args.relogin_account is not None
+        or args.login
         or args.switch_to is not None
         or args.export is not None
         or args.import_ is not None
@@ -2497,6 +3435,13 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     if args.sort and not args.list:
         parser.error("--sort can only be used with 'list'")
 
+    if args.usable_first:
+        if not args.list:
+            parser.error("--usable-first can only be used with 'list'")
+        if args.sort:
+            parser.error("--usable-first cannot be combined with --sort")
+        args.sort = "usable"  # same ordering path as --sort, see poll_policy.usable_sort_key
+
     if args.token_status and args.provider not in ("claude", "all"):
         parser.error("--token-status applies only to Claude Code")
 
@@ -2522,14 +3467,17 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     if args.slot is not None and not (args.add_account or args.add_token is not None):
         parser.error("--slot can only be used with 'add' or 'add-token'")
 
-    if args.email is not None and args.add_token is None:
-        parser.error("--email can only be used with 'add-token'")
+    if args.email is not None and not (args.add_token is not None or args.login):
+        parser.error("--email can only be used with 'add-token' or 'login'")
 
     if args.account is not None and not args.export:
         parser.error("--account can only be used with 'export'")
 
-    if args.alias is not None and not args.add_account:
-        parser.error("--alias can only be used with 'add'")
+    if args.alias is not None and not (args.add_account or args.login):
+        parser.error("--alias can only be used with 'add' or 'login'")
+
+    if args.browser and not args.login:
+        parser.error("--browser can only be used with 'login'")
 
     if args.force and not (args.import_ or args.switch_to):
         parser.error("--force can only be used with 'import' or 'switch <num|email>'")
@@ -2597,6 +3545,10 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
             switcher.set_account_disabled(args.enable_account, False)
         elif args.relogin_account is not None:
             switcher.relogin_account(args.relogin_account)
+        elif args.login:
+            switcher.login_account(
+                email=args.email, alias=args.alias, open_browser=args.browser
+            )
         elif args.list:
             payload = _list_dispatch(switcher, args)
         elif args.switch:

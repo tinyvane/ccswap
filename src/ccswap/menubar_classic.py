@@ -10,7 +10,6 @@ rumps is imported inside functions so this module imports without it.
 
 from __future__ import annotations
 
-import os
 import sys
 
 from dataclasses import dataclass
@@ -51,12 +50,14 @@ def _account_rows(pid, spec, state, mode) -> list[MenuRow]:
     if not accounts:
         return [MenuRow("No managed accounts")]
     rows = []
+    plans = {a.number: a.use_plan for a in getattr(getattr(state, "snapshot", None), "accounts", None) or []}
     for (num, email, active, display, _lg, alias, disabled, fetched_at, login_exp, quar) in accounts:
         tip = display if isinstance(display, str) and display != menubar.menu_note(display) else ""
         rows.append(MenuRow(
             menubar.format_account_label(
                 num, email, display, alias=alias, disabled=disabled, fetched_at=fetched_at,
                 login_expires_at=login_exp, quarantined=quar, mode=mode,
+                use_plan=plans.get(num),
             ),
             action="switch_to" if spec.capabilities.switch else None,
             args=(pid, num),
@@ -275,10 +276,10 @@ def _activate(controller, row) -> bool:
     elif getattr(controller, row.action)(*row.args) and row.args[:1] == ("style",):
         # The style is saved; start again in it, as the popover's setStyle
         # does, once nothing is mid-way through a credential write.
-        if controller.quiesce():
-            os.execv(sys.executable, [sys.executable, "-m", "ccswap", "menubar"])
-        from ccswap.menubar_controller import APP, STYLE_LATER
+        from ccswap.menubar_controller import APP, STYLE_LATER, relaunch
 
+        if controller.quiesce():
+            relaunch(sys.executable, ["menubar"])
         controller.alert(APP, STYLE_LATER)
     return True
 

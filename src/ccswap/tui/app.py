@@ -369,9 +369,10 @@ class CswapApp(App):
             # older worker may have completed a genuinely newer provider fetch.
             # SnapshotSource has already rejected per-account regressions, so
             # merge its canonical usage rows without restoring stale metadata.
+            # The use plan was computed on those rows, so it travels with them.
             incoming = {acc.number: acc for acc in snap.accounts}
             accounts = tuple(
-                replace(acc, usage=other.usage)
+                replace(acc, usage=other.usage, use_plan=other.use_plan)
                 if (
                     (other := incoming.get(acc.number)) is not None
                     and account_identity(acc) == account_identity(other)
@@ -616,6 +617,16 @@ class CswapApp(App):
             )
 
     def do_add_current(self, provider: str) -> None:
+        if capabilities(provider).interactive_add:
+            # Enrollment runs the provider's own sign-in, which needs the terminal the
+            # dashboard is drawing on; send the user to the CLI instead of fighting over it.
+            self.notify(
+                self.gettext(
+                    "{provider} accounts are added with an interactive sign-in. Run '{command}' in a terminal."
+                ).format(provider=PROVIDER_LABELS[provider], command=f"ccswap {provider} login"),
+                severity="warning",
+            )
+            return
         self.push_screen(
             ConfirmModal(
                 self.gettext(

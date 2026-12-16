@@ -44,15 +44,18 @@ from ccswap.fsutil import atomic_write_bytes
 LABEL = "com.ccswap.menubar"
 AUTO_LABEL = "com.ccswap.auto"
 HUB_LABEL = "com.ccswap.hub"
+GUARD_LABEL = "com.ccswap.guard"
 
 # Label -> (subcommand args, launchd ProcessType). A menu bar owner is a UI process;
 # Background would have launchd apply throttled I/O and CPU bands to it. The
 # auto-switch loop sleeps between polls and has nobody waiting on it, so
-# Background is what it wants.
+# Background is what it wants. The guard proxy sits in front of every Claude
+# request, so it must not be throttled either.
 _SERVICES = {
     LABEL: (("menubar",), "Interactive"),
     AUTO_LABEL: (("auto",), "Background"),
     HUB_LABEL: (("hub", "serve"), "Background"),
+    GUARD_LABEL: (("guard", "serve"), "Standard"),
 }
 
 # launchd's default PATH is /usr/bin:/bin:/usr/sbin:/sbin, which covers
@@ -162,8 +165,8 @@ def _path_env(program: list[str]) -> str:
 def _forwarded_env(label: str, env: Mapping[str, str]) -> dict[str, str]:
     """Allowlisted variables of ``env`` for the agent."""
     forwarded = {k: env[k] for k in _FORWARDED_ENV_KEYS if k in env}
-    if label in (AUTO_LABEL, HUB_LABEL):
-        # Both read the installing shell's Claude profile; the hub reads its
+    if label in (AUTO_LABEL, HUB_LABEL, GUARD_LABEL):
+        # All three read the installing shell's Claude profile; the hub reads its
         # Codex home too.
         keys = _AUTO_FORWARDED_ENV_KEYS + (("CODEX_HOME",) if label == HUB_LABEL else ())
         # Inside `ccswap run` the config dir is a throwaway profile under
@@ -247,7 +250,9 @@ def is_loaded(label: str = LABEL, uid: int | None = None) -> bool:
     return _launchctl("print", service_target(label, uid)).returncode == 0
 
 
-def restart_running(uid: int | None = None, backup_dir: Path | None = None) -> dict[str, bool]:
+def restart_running(
+    uid: int | None = None, backup_dir: Path | None = None, skip: tuple[str, ...] = ()
+) -> dict[str, bool]:
     """Restart every running ccswap service on the installed build.
 
     Returns label -> restarted for each service that had a process; False
@@ -259,6 +264,8 @@ def restart_running(uid: int | None = None, backup_dir: Path | None = None) -> d
     _require_macos()
     restarted = {}
     for label in _SERVICES:
+        if label in skip:
+            continue
         pid = status(label, uid)["pid"]
         if pid is None:
             continue

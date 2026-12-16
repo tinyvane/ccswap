@@ -247,3 +247,127 @@ def test_dry_run_engine_gets_no_notifier(tmp_path: Path):
 def test_title_names_the_provider():
     assert notify.event_title("switch", "codex") == "Codex: Auto-switched account"
     assert notify.event_title("all-exhausted", "agy") == "Antigravity: All accounts exhausted"
+    assert notify.event_title("account-exhausted", "opencode-ultra") == "OpenCode Ultra: Account exhausted"
+    assert notify.event_title("spend-active", "claude") == "Claude Code: Extra usage spend started"
+    assert notify.event_title("spend-increase", "claude") == "Claude Code: Extra usage spend increased"
+
+
+def test_spend_alerts_bypass_hourly_dedup_and_format_unlimited():
+    from ccswap.autoswitch import SpendActiveEvent, SpendAlertEvent, SpendIncreaseEvent
+
+    clock = FakeClock()
+    n, rec = _notifier(events="spend-active,spend-increase", clock=clock)
+    ev1 = SpendActiveEvent(
+        account={"number": 1, "email": "a@example.com"},
+        used=2.50,
+        limit=None,
+        currency="USD",
+        delta=2.50,
+        unlimited=True,
+    )
+    ev2 = SpendIncreaseEvent(
+        account={"number": 1, "email": "a@example.com"},
+        used=8.00,
+        limit=None,
+        currency="USD",
+        delta=5.50,
+        unlimited=True,
+    )
+    ev3 = SpendIncreaseEvent(
+        account={"number": 1, "email": "a@example.com"},
+        used=15.00,
+        limit=None,
+        currency="USD",
+        delta=7.00,
+        unlimited=True,
+    )
+    n.handle(ev1)
+    clock.now += 60
+    n.handle(ev2)
+    clock.now += 60
+    n.handle(ev3)
+    assert [c[1]["event"] for c in rec.calls] == [
+        "spend-active",
+        "spend-increase",
+        "spend-increase",
+    ]
+    assert "unlimited" in rec.calls[0][2]["CCSWAP_MESSAGE"]
+    assert rec.calls[2][1]["used"] == 15.0
+    # The stream contract: every event line carries schemaVersion and ts.
+    assert {"schemaVersion", "ts"} <= rec.calls[0][1].keys()
+
+
+def test_spend_alert_uses_the_account_currency():
+    from ccswap.autoswitch import SpendIncreaseEvent
+
+    ev = SpendIncreaseEvent(
+        account={"number": 2, "email": ""}, used=12.0, limit=40.0, currency="EUR", delta=6.0,
+    )
+    assert ev.kind == "spend-increase"
+    assert ev.human() == "extra usage increased on Account-2: +EUR 6.00 (total EUR 12.00, EUR 40.00 cap)"
+
+
+def test_spend_alerts_are_included_in_default_events():
+    from ccswap.autoswitch import SpendActiveEvent, SpendAlertEvent, SpendIncreaseEvent
+
+    defaults = parse_event_kinds(NOTIFY_DEFAULT_EVENTS)
+    assert "spend-active" in defaults
+    assert "spend-increase" in defaults
+
+    n, rec = _notifier()
+    n.handle(
+        SpendActiveEvent(
+            account={"number": 1, "email": "a@example.com"},
+            used=1.25,
+            limit=50.0,
+            currency="USD",
+            delta=1.25,
+        )
+    )
+    n.handle(
+        SpendIncreaseEvent(
+            account={"number": 1, "email": "a@example.com"},
+            used=6.50,
+            limit=50.0,
+            currency="USD",
+            delta=5.25,
+        )
+    )
+    assert [c[1]["event"] for c in rec.calls] == ["spend-active", "spend-increase"]
+
+
+def test_switch_blocked_on_two_accounts_both_sent():
+    from ccswap.autoswitch import SwitchBlockedEvent
+
+    def blocked(n: int) -> SwitchBlockedEvent:
+        return SwitchBlockedEvent(
+            active={"number": n, "email": f"{n}@example.com"},
+            used_pct=98.0,
+            gate="",
+            gate_pct=90.0,
+            reason="no-viable-target",
+            candidates=["#3 skip-live-session"],
+        )
+
+    n, rec = _notifier()
+    n.handle(blocked(1))
+    n.handle(blocked(2))
+    n.handle(blocked(1))
+    assert [c[2]["CCSWAP_EVENT"] for c in rec.calls] == ["switch-blocked"] * 2
+    assert rec.calls[0][2]["CCSWAP_TITLE"] == "Claude Code: Auto-switch blocked"
+
+
+def test_codex_credits_spent_repeats_hourly_per_account():
+    from ccswap.codex_autoswitch import CodexCreditsSpentEvent
+
+    def spent(n: int, balance: float) -> CodexCreditsSpentEvent:
+        return CodexCreditsSpentEvent(
+            account={"number": n, "email": f"{n}@example.com"}, previous=100.0, balance=balance,
+        )
+
+    n, rec = _notifier()
+    n.handle(spent(1, 99.0))
+    n.handle(spent(1, 98.0))  # same account inside the hour: held back
+    n.handle(spent(2, 90.0))
+    assert [c[2]["CCSWAP_EVENT"] for c in rec.calls] == ["codex-credits-spent"] * 2
+    assert notify.event_title("codex-credits-spent", "codex") == "Codex: Credits spent"

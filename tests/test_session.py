@@ -304,6 +304,16 @@ class TestHelpers:
         assert "CLAUDE_CODE_OAUTH_TOKEN" not in env
         assert env["CLAUDE_CONFIG_DIR"] == str(tmp_path)
 
+    @pytest.mark.parametrize("value", ["/another/store", ""])
+    def test_probe_env_drops_the_credential_store_override(
+        self, monkeypatch, tmp_path, value
+    ):
+        # Defined is what counts: an empty value selects the default store.
+        monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", value)
+        env = _probe_env(tmp_path)
+        assert "CLAUDE_SECURESTORAGE_CONFIG_DIR" not in env
+        assert env["CLAUDE_CONFIG_DIR"] == str(tmp_path)
+
     def test_scan_live_sessions_missing_dir(self, tmp_path):
         assert scan_live_sessions(tmp_path / "nope") == ([], 0)
 
@@ -1687,6 +1697,81 @@ class TestRun:
         )
         assert exc.value.env["CLAUDE_CONFIG_DIR"] == str(session_dir)
 
+    @staticmethod
+    def _default_login_of(manager, account_uuid: str, org_uuid: str) -> None:
+        """Put a login in the default profile that carries these account ids,
+        as one stored by a Claude Code sign-in does."""
+        manager.switcher._store._write_active_credentials_file(json.dumps({
+            "claudeAiOauth": {
+                "accessToken": "live-access",
+                "refreshToken": "live-refresh",
+                "expiresAt": 9999999999999,
+                "accountUuid": account_uuid,
+                "organizationUuid": org_uuid,
+            }
+        }))
+
+    def test_fast_path_follows_the_login_under_a_relabelled_config(
+        self, manager, capture_exec, monkeypatch, capsys
+    ):
+        # The config names account 1, the default login is account 2's.
+        # Plain claude already runs as account 2, and a session for it would
+        # be a second copy of that login.
+        monkeypatch.setattr(
+            manager.switcher,
+            "_get_current_account",
+            lambda: ("account1@example.com", "org-uuid-1"),
+        )
+        self._default_login_of(manager, "uuid-2", ORG_UUID)
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", [])
+
+        assert "CLAUDE_CONFIG_DIR" not in exc.value.env
+        assert "already the active default login" in capsys.readouterr().err
+
+    def test_config_naming_the_account_is_no_fast_path_for_another_login(
+        self,
+        manager,
+        capture_exec,
+        monkeypatch,
+        auth_status_tracks_seed,
+        refresh_rotates,
+    ):
+        # The config names account 2, but plain claude would run as account
+        # 1, whose login the default profile holds.
+        monkeypatch.setattr(
+            manager.switcher,
+            "_get_current_account",
+            lambda: (ACCOUNT_EMAIL, ORG_UUID),
+        )
+        self._default_login_of(manager, "uuid-1", "org-uuid-1")
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", [])
+
+        session_dir = session_dir_for(
+            manager.switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        assert exc.value.env["CLAUDE_CONFIG_DIR"] == str(session_dir)
+
+    def test_preset_config_dir_reads_the_default_profiles_login(
+        self, manager, capture_exec, monkeypatch, capsys
+    ):
+        # Written before the variable is set: this is the default profile's
+        # login, which is the one the fast path would run on.
+        self._default_login_of(manager, "uuid-2", ORG_UUID)
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/somewhere/else")
+        monkeypatch.setattr(
+            session_mod.SessionManager,
+            "_default_login_identity",
+            staticmethod(lambda: ("account1@example.com", "org-uuid-1")),
+        )
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", [])
+
+        assert "CLAUDE_CONFIG_DIR" not in exc.value.env
+        assert "already the active default login" in capsys.readouterr().err
+        assert os.environ["CLAUDE_CONFIG_DIR"] == "/somewhere/else"
+
     def test_preset_config_dir_still_uses_session_for_other_account(
         self,
         manager,
@@ -1822,6 +1907,7 @@ class TestRun:
         assert "CLAUDE_CONFIG_DIR" not in exc.value.env
         assert "already the active default login" in capsys.readouterr().err
 
+    @pytest.mark.parametrize("quiet", [False, True])
     def test_auth_override_vars_scrubbed_from_session_env(
         self,
         manager,
@@ -1830,20 +1916,86 @@ class TestRun:
         auth_status_tracks_seed,
         refresh_rotates,
         capsys,
+        quiet,
     ):
         monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-key")
         monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "tok")
         monkeypatch.setenv("UNRELATED_VAR", "kept")
         with pytest.raises(_ExecCalled) as exc:
-            manager.run("2", [])
+            manager.run("2", [], quiet=quiet)
 
         # Warned, and the overrides are scrubbed from the launched env —
         # `cswap run 2` means account 2, not whatever the API key resolves to.
         out = capsys.readouterr().err
+        assert ("[session mode]" in out) is (not quiet)
         assert "Ignoring ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN" in out
         assert "ANTHROPIC_API_KEY" not in exc.value.env
         assert "ANTHROPIC_AUTH_TOKEN" not in exc.value.env
         assert exc.value.env["UNRELATED_VAR"] == "kept"
+
+    @pytest.mark.parametrize("empty", [False, True])
+    @pytest.mark.parametrize("require_session", [False, True])
+    def test_credential_store_override_dropped_from_session_env(
+        self,
+        manager,
+        capture_exec,
+        monkeypatch,
+        tmp_path,
+        auth_status_tracks_seed,
+        refresh_rotates,
+        capsys,
+        empty,
+        require_session,
+    ):
+        value = "" if empty else str(tmp_path / "another-store")
+        monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", value)
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", [], require_session=require_session)
+
+        # `ccswap run 2` means account 2's own store, for the launch and for
+        # every probe that validated the profile before it.
+        session_dir = session_dir_for(
+            manager.switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        assert exc.value.env["CLAUDE_CONFIG_DIR"] == str(session_dir)
+        assert "CLAUDE_SECURESTORAGE_CONFIG_DIR" not in exc.value.env
+        assert auth_status_tracks_seed
+        assert not [
+            env for env in auth_status_tracks_seed
+            if "CLAUDE_SECURESTORAGE_CONFIG_DIR" in env
+        ]
+        assert "Ignoring CLAUDE_SECURESTORAGE_CONFIG_DIR" in capsys.readouterr().err
+        # Only the child's environment changes.
+        assert os.environ["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == value
+
+    def test_no_credential_store_warning_without_the_override(
+        self, manager, capture_exec, auth_status_tracks_seed, refresh_rotates, capsys
+    ):
+        with pytest.raises(_ExecCalled):
+            manager.run("2", [])
+
+        captured = capsys.readouterr()
+        assert "CLAUDE_SECURESTORAGE_CONFIG_DIR" not in captured.out + captured.err
+
+    @pytest.mark.parametrize("empty", [False, True])
+    def test_fast_path_keeps_the_credential_store_override(
+        self, manager, capture_exec, monkeypatch, tmp_path, capsys, empty
+    ):
+        """Plain claude on the default login resolves its store as the
+        caller's shell does, so the variable passes through unannounced."""
+        value = "" if empty else str(tmp_path / "another-store")
+        monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", value)
+        monkeypatch.setattr(
+            manager.switcher,
+            "_get_current_account",
+            lambda: (ACCOUNT_EMAIL, ORG_UUID),
+        )
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", [])
+
+        assert exc.value.env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == value
+        captured = capsys.readouterr()
+        assert "CLAUDE_SECURESTORAGE_CONFIG_DIR" not in captured.out + captured.err
 
     def test_fast_path_keeps_env_untouched(
         self, manager, capture_exec, monkeypatch
@@ -1875,6 +2027,313 @@ class TestRun:
         monkeypatch.setattr(session_mod.shutil, "which", lambda name: None)
         with pytest.raises(SessionError, match="not found on PATH"):
             manager.exec_default([])
+
+
+OTHER_NUM = "1"
+OTHER_EMAIL = "account1@example.com"
+OTHER_ORG_UUID = "org-uuid-1"
+EMPTY_SLOT = "5"
+
+# What a launch that found another account under its slot tells the user.
+RETRY = "run the command again"
+
+
+def _stored_login(tag: str) -> str:
+    return json.dumps(
+        {
+            "claudeAiOauth": {
+                "accessToken": f"{tag}-access",
+                "refreshToken": f"{tag}-refresh",
+                "expiresAt": 9999999999999,
+            }
+        }
+    )
+
+
+def _stored_config(email: str, org_uuid: str) -> str:
+    return json.dumps(
+        {
+            "oauthAccount": {
+                "emailAddress": email,
+                "accountUuid": f"uuid-{org_uuid or 'personal'}",
+                "organizationUuid": org_uuid,
+            },
+            "theme": "light",
+        }
+    )
+
+
+@pytest.fixture
+def two_accounts(seeded_switcher) -> ClaudeAccountSwitcher:
+    """Account 1 is backed up too, so a launch of either slot can succeed."""
+    seeded_switcher._write_account_credentials(
+        OTHER_NUM, OTHER_EMAIL, _stored_login("other")
+    )
+    seeded_switcher._write_account_config(
+        OTHER_NUM, OTHER_EMAIL, _stored_config(OTHER_EMAIL, OTHER_ORG_UUID)
+    )
+    return seeded_switcher
+
+
+@pytest.fixture
+def one_email_two_accounts(seeded_switcher) -> ClaudeAccountSwitcher:
+    """Slot 1 holds the organisation account of ACCOUNT_EMAIL and slot 2 its
+    personal account, the pair only the organisation UUID tells apart."""
+    data = seeded_switcher._get_sequence_data()
+    data["accounts"][OTHER_NUM]["email"] = ACCOUNT_EMAIL
+    data["accounts"][ACCOUNT_NUM]["organizationUuid"] = ""
+    seeded_switcher._write_json(seeded_switcher.sequence_file, data)
+    for num, tag, org in ((OTHER_NUM, "organisation", OTHER_ORG_UUID),
+                          (ACCOUNT_NUM, "personal", "")):
+        seeded_switcher._write_account_credentials(num, ACCOUNT_EMAIL, _stored_login(tag))
+        seeded_switcher._write_account_config(
+            num, ACCOUNT_EMAIL, _stored_config(ACCOUNT_EMAIL, org)
+        )
+    return seeded_switcher
+
+
+@pytest.fixture
+def auth_status_reads_profile(monkeypatch):
+    """Fake `claude auth status --json` that answers as the login the profile
+    holds, so a profile seeded with another account says so."""
+
+    def fake_run(cmd, env=None, **kwargs):
+        config_dir = Path(env["CLAUDE_CONFIG_DIR"])
+        payload = {"loggedIn": False, "authMethod": "none"}
+        if (config_dir / ".credentials.json").exists():
+            account = json.loads(
+                (config_dir / ".claude.json").read_text(encoding="utf-8")
+            )["oauthAccount"]
+            payload = {
+                "loggedIn": True,
+                "authMethod": "claude.ai",
+                "email": account["emailAddress"],
+            }
+            if account["organizationUuid"]:
+                payload["orgId"] = account["organizationUuid"]
+        return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(session_mod.subprocess, "run", fake_run)
+
+
+@pytest.fixture
+def gate(monkeypatch):
+    """The consume gate without the network: it keeps the stored login.
+
+    setup_session calls it between its resolution and its lock, so a callable
+    appended to the returned list runs in exactly that gap, once."""
+    in_the_gap: list = []
+
+    def fake_gate(self, account_num: str, email: str, snapshot: str):
+        while in_the_gap:
+            in_the_gap.pop()()
+        return oauth.RefreshOutcome(snapshot, None)
+
+    monkeypatch.setattr(ClaudeAccountSwitcher, "consume_backup_grant", fake_gate)
+    return in_the_gap
+
+
+def _swap(switcher: ClaudeAccountSwitcher) -> None:
+    """`ccswap swap 1 2`: slot 2 comes to hold the other account."""
+    switcher.swap_accounts(OTHER_NUM, ACCOUNT_NUM)
+
+
+def _move(switcher: ClaudeAccountSwitcher) -> None:
+    """`ccswap move 2 5`: slot 2 comes to hold no account."""
+    switcher.move_account(ACCOUNT_NUM, EMPTY_SLOT)
+
+
+RENUMBERINGS = [
+    pytest.param(_swap, OTHER_NUM, id="swap"),
+    pytest.param(_move, EMPTY_SLOT, id="move"),
+]
+
+
+def _after_first_resolve(monkeypatch, switcher, renumber) -> None:
+    """Let ``renumber`` land right after the launch's first resolve_account."""
+    resolve = switcher.resolve_account
+    answered: list[str] = []
+
+    def resolve_then_renumber(identifier: str) -> tuple[str, str, str]:
+        result = resolve(identifier)
+        answered.append(identifier)
+        if len(answered) == 1:
+            renumber(switcher)
+        return result
+
+    monkeypatch.setattr(switcher, "resolve_account", resolve_then_renumber)
+
+
+def _profiles(switcher: ClaudeAccountSwitcher) -> list[str]:
+    sessions = switcher.backup_dir / "sessions"
+    return sorted(p.name for p in sessions.iterdir()) if sessions.is_dir() else []
+
+
+class TestRunLaunchesTheAccountItResolved:
+    """A launch settles on one account, by email and organisation UUID, and
+    a swap or move that renumbers its slot meanwhile stops it."""
+
+    @pytest.mark.parametrize("renumber, _new_slot", RENUMBERINGS)
+    def test_slot_renumbered_between_run_and_setup_session(
+        self, two_accounts, capture_exec, auth_status_reads_profile, gate,
+        monkeypatch, renumber, _new_slot,
+    ):
+        manager = SessionManager(two_accounts)
+        _after_first_resolve(monkeypatch, two_accounts, renumber)
+
+        # SessionError, not _ExecCalled: nothing may launch.
+        with pytest.raises(SessionError, match=RETRY):
+            manager.run("2", [])
+
+        assert _profiles(two_accounts) == []
+
+    @pytest.mark.parametrize("renumber, new_slot", RENUMBERINGS)
+    def test_an_email_follows_its_account_to_the_new_slot(
+        self, two_accounts, capture_exec, auth_status_reads_profile, gate,
+        monkeypatch, renumber, new_slot,
+    ):
+        manager = SessionManager(two_accounts)
+        _after_first_resolve(monkeypatch, two_accounts, renumber)
+
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run(ACCOUNT_EMAIL, [])
+
+        session_dir = Path(exc.value.env["CLAUDE_CONFIG_DIR"])
+        assert session_dir == session_dir_for(
+            two_accounts.backup_dir, new_slot, ACCOUNT_EMAIL
+        )
+        assert read_session_identity(session_dir) == (ACCOUNT_EMAIL, ORG_UUID)
+
+    def test_unknown_slot_is_not_called_a_renumbering(self, two_accounts, capture_exec):
+        manager = SessionManager(two_accounts)
+
+        with pytest.raises(AccountNotFoundError, match="Account-9 does not exist"):
+            manager.run("9", [])
+
+    def test_slots_swapped_before_the_bootstrap_lock(
+        self, one_email_two_accounts, capture_exec, auth_status_reads_profile, gate,
+    ):
+        """With one email on both accounts the swap leaves the organisation's
+        login under the very backup key the bootstrap reads."""
+        switcher = one_email_two_accounts
+        manager = SessionManager(switcher)
+        gate.append(lambda: _swap(switcher))
+
+        with pytest.raises(SessionError, match=RETRY):
+            manager.run("2", [])
+
+        assert _profiles(switcher) == []
+
+    def test_a_swap_after_setup_session_stops_the_launch(
+        self, one_email_two_accounts, capture_exec, auth_status_reads_profile,
+        gate, monkeypatch,
+    ):
+        """setup_session can return from its unlocked reuse check; a swap
+        landing before the exec must still stop the launch."""
+        switcher = one_email_two_accounts
+        manager = SessionManager(switcher)
+        setup = SessionManager.setup_session
+
+        def setup_then_swap(self, *args, **kwargs):
+            result = setup(self, *args, **kwargs)
+            _swap(switcher)
+            return result
+
+        monkeypatch.setattr(SessionManager, "setup_session", setup_then_swap)
+
+        with pytest.raises(SessionError, match=RETRY):
+            manager.run("2", [])
+
+    def test_a_launch_reserves_its_slot_against_swap_and_move(
+        self, two_accounts, capture_exec, auth_status_reads_profile, gate,
+    ):
+        manager = SessionManager(two_accounts)
+        with pytest.raises(_ExecCalled):
+            manager.run("2", [])
+        backup = two_accounts.backup_dir
+        assert session_mod.launch_reserved_pids(backup, ACCOUNT_NUM) == [os.getpid()]
+
+        with pytest.raises(SessionError, match="being launched"):
+            _swap(two_accounts)
+        with pytest.raises(SessionError, match="being launched"):
+            _move(two_accounts)
+
+    def test_a_reservation_ends_with_its_process(self, two_accounts):
+        import subprocess
+
+        done = subprocess.Popen([sys.executable, "-c", ""])
+        done.wait()
+        session_mod.reserve_launch(two_accounts.backup_dir, ACCOUNT_NUM, done.pid)
+        assert session_mod.launch_reserved_pids(two_accounts.backup_dir, ACCOUNT_NUM) == []
+        _swap(two_accounts)  # not refused
+
+    def test_slot_vacated_before_the_bootstrap_lock(
+        self, two_accounts, capture_exec, auth_status_reads_profile, gate
+    ):
+        manager = SessionManager(two_accounts)
+        gate.append(lambda: _move(two_accounts))
+
+        with pytest.raises(SessionError, match=RETRY):
+            manager.run("2", [])
+
+        assert _profiles(two_accounts) == []
+
+    @pytest.mark.parametrize("renumber, _new_slot", RENUMBERINGS)
+    def test_mapped_directory_whose_slot_was_renumbered(
+        self, two_accounts, temp_home, capture_exec, auth_status_reads_profile,
+        gate, monkeypatch, renumber, _new_slot,
+    ):
+        """The mapping names account 2; the renumbering lands after the
+        mapping gave its slot number."""
+        from ccswap.mappings import MappingStore
+
+        repo = temp_home / "work"
+        repo.mkdir()
+        MappingStore(two_accounts.backup_dir).set(repo, ACCOUNT_EMAIL, ORG_UUID)
+        monkeypatch.chdir(repo)
+        account_for_directory = two_accounts.account_for_directory
+
+        def lookup_then_renumber(directory):
+            found = account_for_directory(directory)
+            renumber(two_accounts)
+            return found
+
+        monkeypatch.setattr(two_accounts, "account_for_directory", lookup_then_renumber)
+        slot, email, org_uuid = two_accounts.account_for_directory(os.getcwd())
+        assert (slot, email, org_uuid) == (ACCOUNT_NUM, ACCOUNT_EMAIL, ORG_UUID)
+
+        with pytest.raises(SessionError, match=RETRY):
+            SessionManager(two_accounts).run(
+                slot, [], expected_identity=(email, org_uuid)
+            )
+        assert _profiles(two_accounts) == []
+
+    def test_expected_identity_that_matches_launches(
+        self, two_accounts, capture_exec, auth_status_reads_profile, gate
+    ):
+        manager = SessionManager(two_accounts)
+
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", [], expected_identity=(ACCOUNT_EMAIL, ORG_UUID))
+
+        session_dir = Path(exc.value.env["CLAUDE_CONFIG_DIR"])
+        assert read_session_identity(session_dir) == (ACCOUNT_EMAIL, ORG_UUID)
+
+    @pytest.mark.parametrize(
+        "expected",
+        [(OTHER_EMAIL, OTHER_ORG_UUID), (ACCOUNT_EMAIL, ""), (ACCOUNT_EMAIL, "org-x")],
+    )
+    def test_setup_session_refuses_another_identity(
+        self, two_accounts, auth_status_reads_profile, gate, expected
+    ):
+        """The organisation is compared exactly: an empty one is the personal
+        account, not a wildcard."""
+        manager = SessionManager(two_accounts)
+
+        with pytest.raises(SessionError, match=RETRY):
+            manager.setup_session("2", share=False, expected_identity=expected)
+
+        assert _profiles(two_accounts) == []
 
 
 class TestExec:
@@ -2122,6 +2581,81 @@ class TestGuards:
         assert not (session_dir / ".credentials.json").exists()
         assert (session_dir / ".claude.json").exists()  # history preserved
         assert block_real_keychain.get_password(service, account) is None
+
+    @pytest.mark.parametrize("live", [False, True], ids=["exited", "live"])
+    def test_backup_write_that_keeps_the_refresh_token_leaves_the_profile(
+        self, seeded_switcher, live
+    ):
+        """A new access token for the stored login, or the same bytes again,
+        puts the profile no further behind: its login stays, and a live one
+        is not marked stale."""
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        (session_dir / ".credentials.json").write_text(ROTATED_CREDS)
+        if live:
+            make_live(session_dir)
+        same_login = json.loads(CREDS)
+        same_login["claudeAiOauth"]["accessToken"] = "newer-access"
+
+        seeded_switcher._write_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL, json.dumps(same_login)
+        )
+
+        assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
+        assert not session_mod.is_session_stale(session_dir)
+
+    @pytest.mark.parametrize("live", [False, True], ids=["exited", "live"])
+    def test_backup_write_of_the_profiles_own_login_clears_its_stale_marker(
+        self, seeded_switcher, live
+    ):
+        """Once the backup holds the refresh token the profile holds, the
+        profile is not behind it, whatever an earlier write marked."""
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        (session_dir / ".credentials.json").write_text(ROTATED_CREDS)
+        if live:
+            make_live(session_dir)
+        session_mod.mark_session_stale(session_dir)
+
+        seeded_switcher._write_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS
+        )
+
+        assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
+        assert not session_mod.is_session_stale(session_dir)
+
+    def test_backup_write_does_not_take_the_seed_of_an_unreadable_profile_as_its_login(
+        self, seeded_switcher, monkeypatch
+    ):
+        """With the profile's Keychain item unreadable, the plaintext seed
+        may be older than the login claude holds, so a seed that matches the
+        written login is no evidence the profile is level: the marker stays."""
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        make_live(session_dir)
+        (session_dir / ".credentials.json").write_text(ROTATED_CREDS)
+        session_mod.mark_session_stale(session_dir)
+        monkeypatch.setattr(session_mod, "_STRICT_KEYCHAIN_RETRY_DELAY", 0)
+        store_read = macos_keychain.get_password
+        profile_item = keychain_service_name(session_dir)
+
+        def locked(service: str, account: str) -> str | None:
+            if service == profile_item:
+                raise macos_keychain.KeychainError("keychain is locked")
+            return store_read(service, account)
+
+        monkeypatch.setattr(macos_keychain, "get_password", locked)
+
+        seeded_switcher._write_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS
+        )
+
+        assert session_mod.is_session_stale(session_dir)
 
     @pytest.mark.parametrize(
         "dir_still_there", [True, False],
@@ -4181,7 +4715,10 @@ class TestShareHistoryDecision:
         manager.switcher.platform = Platform.WINDOWS
         handed_over = []
 
-        def setup_session(identifier, share, share_history=None):
+        def setup_session(
+            identifier, share, share_history=None, *, quiet=False,
+            expected_identity=None,
+        ):
             handed_over.append(share_history)
             raise SessionError("stop here")
 
@@ -4246,8 +4783,9 @@ class TestShareHistoryDecision:
         assert "chat history" not in out
 
     @pytest.mark.parametrize("how", ["flag", "setting"])
+    @pytest.mark.parametrize("quiet", [False, True])
     def test_fast_path_says_whose_history_it_uses_when_the_account_has_its_own(
-        self, manager, capture_exec, monkeypatch, capsys, how
+        self, manager, capture_exec, monkeypatch, capsys, how, quiet
     ):
         """The one launch of the account whose conversations ``--resume``
         will not find among the others, and the reverse."""
@@ -4256,10 +4794,12 @@ class TestShareHistoryDecision:
         requested = self._not_sharing(manager, how)
 
         with pytest.raises(_ExecCalled) as exc:
-            manager.run("2", [], share_history=requested)
+            manager.run("2", [], share_history=requested, quiet=quiet)
 
         assert "CLAUDE_CONFIG_DIR" not in exc.value.env
-        assert "default login's chat history" in capsys.readouterr().err
+        err = capsys.readouterr().err
+        assert ("launching claude directly" in err) is (not quiet)
+        assert ("default login's chat history" in err) is (not quiet)
         # Said, not acted on: the history stays where the user keeps it.
         assert (
             session_dir / "projects" / "-home-user-app" / "bbb.jsonl"
@@ -5736,6 +6276,7 @@ class _PickEnv:
         sw.account_kind_for.side_effect = lambda n: (kinds or {}).get(n, "oauth")
         sw.account_identity.side_effect = lambda n: {"email": f"{n}@x.com"}
         sw.live_session_pids_for.return_value = []
+        sw.live_session_starts_for.side_effect = lambda n, e: []
         sw._get_sequence_data_migrated.return_value = {}
         sw._find_account_slot.return_value = active
         sw.usage_entries_by_account.return_value = {
@@ -5749,7 +6290,7 @@ class _PickEnv:
 
         def fake_list(d=None):
             self.plain_dirs.append(d)
-            return [object()] * plain
+            return [SimpleNamespace(started_at=0) for _ in range(plain)]
 
         monkeypatch.setattr(session_mod, "list_sessions", fake_list)
 
@@ -5799,3 +6340,451 @@ def test_auto_pick_require_session_excludes_active(monkeypatch):
     assert env.pick(require_session=True)[0] == "2"
     only_active = _PickEnv(monkeypatch, {"1": _u(five=1)}, plain=0)
     assert only_active.pick(require_session=True) is None
+
+
+def test_pick_least_busy_respects_concurrency_reserve():
+    from ccswap.session import GateThresholds, pick_least_busy
+
+    # Account 1 is at 80% 5h with 2 live sessions; with reserve_5h=8% its
+    # effective load is 80 + 16 = 96 >= 90, so it is dropped in favor of 2.
+    picked = pick_least_busy(
+        ["1", "2"],
+        {"1": _u(five=80, seven=10), "2": _u(five=50, seven=10)},
+        {"1": 2, "2": 3},
+        GateThresholds(90.0, {}),
+        reserve_5h=8.0,
+        reserve_7d=2.0,
+    )
+    assert picked is not None
+    assert picked[0] == "2"
+
+
+def test_auto_pick_launch_leases_spread_parallel_spawns(monkeypatch, tmp_path):
+    from ccswap.settings import set_setting
+
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    set_setting(backup, "run.reservePercent5h", "0")
+    set_setting(backup, "run.reservePercent7d", "0")
+    env = _PickEnv(
+        monkeypatch,
+        {"1": _u(five=10, seven=10), "2": _u(five=10, seven=10), "3": _u(five=10, seven=10)},
+        plain=0,
+    )
+    env.sw.backup_dir = backup
+    picks = [env.pick(record_lease=True)[0] for _ in range(9)]
+    assert picks.count("1") == 3
+    assert picks.count("2") == 3
+    assert picks.count("3") == 3
+
+
+def test_auto_pick_does_not_count_a_lease_whose_session_is_live(monkeypatch, tmp_path):
+    """A launch whose session record is already visible counts once, not twice."""
+    import time
+
+    from ccswap.settings import set_setting
+
+    backup = tmp_path / "backup"
+    (backup / "sessions").mkdir(parents=True)
+    set_setting(backup, "run.reservePercent5h", "8")
+    set_setting(backup, "run.reservePercent7d", "0")
+    now = time.time()
+    (backup / "sessions" / ".launch-leases.json").write_text(
+        json.dumps([{"slot": "2", "ts": now - 5}]), encoding="utf-8"
+    )
+    env = _PickEnv(monkeypatch, {"1": _u(five=95), "2": _u(five=80)}, plain=0)
+    env.sw.backup_dir = backup
+    env.sw.live_session_pids_for.side_effect = lambda n, e: [4242] if n == "2" else []
+    env.sw.live_session_starts_for.side_effect = lambda n, e: [now - 4] if n == "2" else []
+    picked = env.pick(record_lease=True)
+    assert picked is not None
+    assert picked[:3] == ("2", "2@x.com", 1)
+
+
+def test_auto_pick_matches_default_session_to_active_slot_lease(monkeypatch, tmp_path):
+    import time
+
+    now = time.time()
+    env = _PickEnv(monkeypatch, {"1": _u(five=10)})
+    env.sw.backup_dir = tmp_path
+    (tmp_path / "sessions").mkdir()
+    (tmp_path / "sessions" / ".launch-leases.json").write_text(
+        json.dumps([{"slot": "1", "ts": now - 5}]), encoding="utf-8"
+    )
+    session = SimpleNamespace(started_at=int((now - 4) * 1000))
+    monkeypatch.setattr(env.mod, "list_sessions", lambda d: [session])
+
+    assert env.pick(record_lease=True)[:3] == ("1", "1@x.com", 1)
+
+
+def test_unmatched_leases_counts_only_launches_without_a_live_session():
+    from ccswap.session import _unmatched_leases
+
+    assert _unmatched_leases([], [1.0]) == 0
+    assert _unmatched_leases([10.0], []) == 1
+    assert _unmatched_leases([10.0], [11.0]) == 0
+    # A session that started before the lease belongs to an earlier launch.
+    assert _unmatched_leases([10.0], [9.0]) == 1
+    assert _unmatched_leases([10.0, 12.0], [11.0]) == 1
+    assert _unmatched_leases([10.0, 12.0], [11.0, 13.0]) == 0
+
+
+def test_auto_pick_keeps_unexpired_last_good_floor_for_stale_spent_account(monkeypatch):
+    """A spent account whose cached poll aged past STALE_OK_S between polls
+    still has an unexpired 100% window in last_good and must NEVER be picked
+    over a busy account with real headroom."""
+    from unittest.mock import MagicMock
+
+    env = _PickEnv(monkeypatch, {"1": None, "2": _u(seven=47.0)}, active="2", plain=4)
+    stale_spent = MagicMock(
+        decision_value=lambda: None,
+        last_good={"seven_day": {"pct": 100.0, "resets_at": "2099-01-01T00:00:00+00:00"}},
+    )
+    healthy = MagicMock(
+        decision_value=lambda: {"seven_day": {"pct": 47.0, "resets_at": "2099-01-01T00:00:00+00:00"}},
+        last_good={"seven_day": {"pct": 47.0, "resets_at": "2099-01-01T00:00:00+00:00"}},
+    )
+    env.sw.usage_entries_by_account.return_value = {"1": stale_spent, "2": healthy}
+    picked = env.pick(fail_closed=True)
+    assert picked is not None
+    assert picked[0] == "2"
+
+
+def test_pick_least_busy_prefer_known_ranks_known_ahead_of_unknown():
+    from ccswap.session import GateThresholds, pick_least_busy
+
+    picked = pick_least_busy(
+        ["1", "2"],
+        {"1": None, "2": _u(seven=47.0)},
+        {"1": 0, "2": 4},
+        GateThresholds(90.0, {}),
+        prefer_known=True,
+    )
+    assert picked == ("2", 4, 47.0)
+
+
+def test_auto_pick_stale_low_floor_never_outranks_fresh_reading(monkeypatch):
+    """A stale 10% reading with a future reset says nothing about headroom
+    now: with equal sessions the fresh 50% reading must still win, so the
+    floor only rejects and never ranks."""
+    from unittest.mock import MagicMock
+
+    env = _PickEnv(monkeypatch, {"1": None, "2": _u(seven=50.0)}, active=None)
+    stale_low = MagicMock(
+        decision_value=lambda: None,
+        last_good={"seven_day": {"pct": 10.0, "resets_at": "2099-01-01T00:00:00+00:00"}},
+    )
+    fresh = MagicMock(
+        decision_value=lambda: {"seven_day": {"pct": 50.0, "resets_at": "2099-01-01T00:00:00+00:00"}},
+        last_good={"seven_day": {"pct": 50.0, "resets_at": "2099-01-01T00:00:00+00:00"}},
+    )
+    env.sw.usage_entries_by_account.return_value = {"1": stale_low, "2": fresh}
+    picked = env.pick(fail_closed=True)
+    assert picked is not None
+    assert picked[0] == "2"
+    assert picked[3] == 50.0
+
+
+def test_pick_least_busy_floor_rejects_but_does_not_rank():
+    from ccswap.session import GateThresholds, pick_least_busy
+
+    future = "2099-01-01T00:00:00+00:00"
+    spent = {"seven_day": {"pct": 100.0, "resets_at": future}}
+    low = {"seven_day": {"pct": 10.0, "resets_at": future}}
+    gates = GateThresholds(90.0, {})
+    assert pick_least_busy(["1"], {"1": None}, {"1": 0}, gates, floors={"1": spent}) is None
+    assert pick_least_busy(["1"], {"1": None}, {"1": 0}, gates, floors={"1": low}) == ("1", 0, None)
+
+
+def test_auto_pick_falls_back_to_unleased_pick_when_lease_lock_times_out(monkeypatch, tmp_path):
+    from ccswap import session as session_mod
+    from ccswap.exceptions import LockError
+
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    seen_timeouts: list[float] = []
+
+    class BusyLock:
+        def __init__(self, path, timeout=10.0):
+            seen_timeouts.append(timeout)
+
+        def __enter__(self):
+            raise LockError("Failed to acquire lock - another instance may be running")
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(session_mod, "FileLock", BusyLock)
+
+    env = _PickEnv(monkeypatch, {"1": _u(five=95), "2": _u(five=40)}, plain=0)
+    env.sw.backup_dir = backup
+    picked = env.pick(record_lease=True, fail_closed=True)
+    assert picked == ("2", "2@x.com", 0, 40.0)
+    assert seen_timeouts == [15.0]
+    assert not (backup / "sessions" / ".launch-leases.json").exists()
+
+    # Quota gating still refuses when every account is exhausted (>= guard.blockThreshold).
+    exhausted = _PickEnv(monkeypatch, {"1": _u(five=100), "2": _u(five=98)}, plain=0)
+    exhausted.sw.backup_dir = backup
+    assert exhausted.pick(record_lease=True, fail_closed=True) is None
+
+    # Fallback rescans live sessions after the lock wait so launches that came
+    # up during the wait are counted instead of piling onto the same slot.
+    scan_round = {"1": 0, "2": 0}
+
+    def starts_after_wait(n, e):
+        scan_round[n] += 1
+        # Slot 1 appears idle on the pre-lock scan, then busy on the post-wait rescan.
+        if n == "1" and scan_round[n] >= 2:
+            return [100.0]
+        return []
+
+    spread = _PickEnv(monkeypatch, {"1": _u(five=20), "2": _u(five=20)}, plain=0)
+    spread.sw.backup_dir = backup
+    spread.sw.live_session_starts_for.side_effect = starts_after_wait
+    assert spread.pick(record_lease=True, fail_closed=True) == ("2", "2@x.com", 0, 20.0)
+    assert scan_round == {"1": 2, "2": 2}
+
+
+def test_auto_pick_scans_sessions_once_outside_lease_lock_and_reads_now_inside(
+    monkeypatch, tmp_path
+):
+    from ccswap import session as session_mod
+
+    backup = tmp_path / "backup"
+    backup.mkdir()
+
+    clock = [1000.0]
+    lock_held = False
+    scanned_while_locked: list[str] = []
+    seen_timeouts: list[float] = []
+
+    class TrackingLock:
+        def __init__(self, path, timeout=10.0):
+            seen_timeouts.append(timeout)
+
+        def __enter__(self):
+            nonlocal lock_held
+            lock_held = True
+            return self
+
+        def __exit__(self, *args):
+            nonlocal lock_held
+            lock_held = False
+            return False
+
+    monkeypatch.setattr(session_mod, "FileLock", TrackingLock)
+    monkeypatch.setattr(session_mod.time, "time", lambda: clock[0])
+
+    env = _PickEnv(monkeypatch, {"1": _u(five=10), "2": _u(five=20)}, active="1", plain=0)
+    env.sw.backup_dir = backup
+
+    orig_list = session_mod.list_sessions
+
+    def tracking_list(d=None):
+        if lock_held:
+            scanned_while_locked.append("list_sessions")
+        clock[0] += 3.0
+        return orig_list(d)
+
+    def tracking_starts(n, e):
+        if lock_held:
+            scanned_while_locked.append(f"starts:{n}")
+        clock[0] += 2.0
+        return []
+
+    monkeypatch.setattr(session_mod, "list_sessions", tracking_list)
+    env.sw.live_session_starts_for.side_effect = tracking_starts
+
+    picked = env.pick(record_lease=True)
+    assert picked is not None
+    assert scanned_while_locked == []
+    assert env.sw.live_session_pids_for.call_count == 0
+    assert env.sw.live_session_starts_for.call_count == 2
+    assert seen_timeouts == [15.0]
+
+    leases = json.loads((backup / "sessions" / ".launch-leases.json").read_text(encoding="utf-8"))
+    # Two candidates (+4.0s) + default sessions scan (+3.0s) = 1007.0s sampled inside lock.
+    assert leases == [{"slot": picked[0], "ts": 1007.0}]
+
+
+def test_auto_pick_default_zero_reserve_keeps_slot_after_short_lived_leases(monkeypatch, tmp_path):
+    import time
+
+    backup = tmp_path / "backup"
+    (backup / "sessions").mkdir(parents=True)
+    now = time.time()
+    (backup / "sessions" / ".launch-leases.json").write_text(
+        json.dumps([
+            {"slot": "2", "ts": now - 6},
+            {"slot": "2", "ts": now - 4},
+            {"slot": "2", "ts": now - 2},
+        ]),
+        encoding="utf-8",
+    )
+    env = _PickEnv(monkeypatch, {"1": _u(five=95), "2": _u(five=70)}, plain=0)
+    env.sw.backup_dir = backup
+    picked = env.pick(record_lease=True, fail_closed=True)
+    assert picked is not None
+    assert picked[0] == "2"
+
+
+def test_auto_pick_fail_closed_uses_remaining_free_quota_up_to_guard_threshold(monkeypatch):
+    """When all accounts are >= autoswitch.threshold (90%), fail-closed still
+    uses an account with known headroom below guard.blockThreshold (98%) instead
+    of stranding the last 10% of subscription quota, and only returns None once
+    every account hits >= 98%."""
+    env = _PickEnv(monkeypatch, {"1": _u(seven=100.0), "2": _u(seven=90.0)}, active="2", plain=2)
+    picked = env.pick(fail_closed=True)
+    assert picked is not None
+    assert picked[0] == "2"
+    assert picked[3] == 90.0
+
+    env_full = _PickEnv(monkeypatch, {"1": _u(seven=100.0), "2": _u(seven=98.0)}, active="2", plain=0)
+    assert env_full.pick(fail_closed=True) is None
+
+
+def test_auto_pick_fail_closed_first_pick_stays_under_guard_ceiling(monkeypatch):
+    """guard.blockThreshold below autoswitch.threshold bounds the first pick:
+    at 85% with threshold 90 and blockThreshold 80, no pick in either mode."""
+    from ccswap import session as session_mod
+    from ccswap import settings as settings_mod
+
+    monkeypatch.setattr(
+        session_mod, "load_guard_settings",
+        lambda _root: settings_mod.GuardSettings(block_threshold=80.0),
+    )
+    env = _PickEnv(monkeypatch, {"1": _u(seven=85.0), "2": _u(seven=85.0)}, plain=0)
+    assert env.pick(fail_closed=True) is None
+    assert env.pick() is None
+
+
+def test_auto_pick_uses_fail_closed_arg_only_not_run_setting(monkeypatch, tmp_path):
+    """auto_pick_slot uses its fail_closed argument rather than re-reading run.failClosed."""
+    from ccswap.settings import set_setting
+
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    set_setting(backup, "run.failClosed", "true")
+    env = _PickEnv(monkeypatch, {"1": _u(five=95.0)}, active=None, plain=0)
+    env.sw.backup_dir = backup
+    # With fail_closed=False explicitly, second tier does not run even when run.failClosed is on.
+    assert env.pick(fail_closed=False) is None
+    assert env.pick(fail_closed=True) == ("1", "1@x.com", 0, 95.0)
+
+
+def test_auto_pick_caps_first_pass_gates_at_guard_block_threshold(monkeypatch, tmp_path):
+    """First-pass gates are capped at guard.blockThreshold: with
+    autoswitch.threshold=99 and guard.blockThreshold=98, usage 98.5 is rejected."""
+    from ccswap.settings import set_setting
+
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    set_setting(backup, "autoswitch.threshold", "99")
+    set_setting(backup, "guard.blockThreshold", "98")
+    env = _PickEnv(monkeypatch, {"1": _u(five=98.5)}, active=None, plain=0)
+    env.sw.backup_dir = backup
+    assert env.pick(fail_closed=False) is None
+    assert env.pick(fail_closed=True) is None
+
+
+def test_auto_pick_second_tier_keeps_stricter_per_window_overrides(monkeypatch, tmp_path):
+    """Second tier lifts the default gate to guard.blockThreshold while keeping
+    per-window overrides stricter than autoswitch.threshold (e.g. 7d=70)."""
+    from ccswap.settings import set_setting
+
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    set_setting(backup, "autoswitch.threshold", "90")
+    set_setting(backup, "autoswitch.threshold7d", "70")
+    set_setting(backup, "guard.blockThreshold", "98")
+
+    # Account 1 is at 95% 5h and 80% 7d: must be rejected in second tier because 80 >= 70.
+    rejected_env = _PickEnv(
+        monkeypatch, {"1": _u(five=95.0, seven=80.0)}, active=None, plain=0
+    )
+    rejected_env.sw.backup_dir = backup
+    assert rejected_env.pick(fail_closed=True) is None
+
+    # Account 2 at 95% 5h and 60% 7d passes second tier (5h < 98 and 7d < 70).
+    ok_env = _PickEnv(
+        monkeypatch,
+        {"1": _u(five=95.0, seven=80.0), "2": _u(five=95.0, seven=60.0)},
+        active=None,
+        plain=0,
+    )
+    ok_env.sw.backup_dir = backup
+    picked = ok_env.pick(fail_closed=True)
+    assert picked is not None
+    assert picked[0] == "2"
+
+
+def test_auto_pick_fail_closed_unknown_does_not_hide_known_second_tier_quota(monkeypatch):
+    """In fail-closed mode, both tiers run over known-usage accounts before
+    falling back to unknown-usage accounts."""
+    # Account 1 unknown, Account 2 known at 95% (threshold 90, ceiling 98): pick Account 2.
+    env = _PickEnv(monkeypatch, {"1": None, "2": _u(five=95.0)}, active=None, plain=0)
+    picked = env.pick(fail_closed=True)
+    assert picked == ("2", "2@x.com", 0, 95.0)
+
+    # Once the known account is >= 98% (passes neither tier), fall back to unknown.
+    env_fallback = _PickEnv(monkeypatch, {"1": None, "2": _u(five=98.0)}, active=None, plain=0)
+    picked_fallback = env_fallback.pick(fail_closed=True)
+    assert picked_fallback == ("1", "1@x.com", 0, None)
+
+
+def test_auto_pick_expired_token_applies_unexpired_last_good_floor(monkeypatch):
+    """An expired-token account whose last_good holds an unexpired 100% window
+    must be rejected because refreshing a token does not restore quota."""
+    from unittest.mock import MagicMock
+
+    from ccswap.json_output import USAGE_TOKEN_EXPIRED
+
+    expired_spent = MagicMock(
+        decision_value=lambda: USAGE_TOKEN_EXPIRED,
+        last_good={"seven_day": {"pct": 100.0, "resets_at": "2099-01-01T00:00:00+00:00"}},
+    )
+    env = _PickEnv(monkeypatch, {"1": USAGE_TOKEN_EXPIRED}, active=None, plain=0)
+    env.sw.usage_entries_by_account.return_value = {"1": expired_spent}
+    assert env.pick(fail_closed=True) is None
+    assert env.pick(fail_closed=False) is None
+
+
+def test_auto_pick_matches_launch_lease_against_default_profile_live_sessions(
+    monkeypatch, tmp_path
+):
+    """When the picked account is the active default login, plain claude runs
+    on the default profile; its live session start time must match the active
+    account's lease so the launch is not double-counted."""
+    import time
+
+    from ccswap import session as session_mod
+    from ccswap.process_detection import ClaudeSession
+    from ccswap.settings import set_setting
+
+    backup = tmp_path / "backup"
+    (backup / "sessions").mkdir(parents=True)
+    set_setting(backup, "run.reservePercent5h", "8")
+    set_setting(backup, "run.reservePercent7d", "0")
+    now = time.time()
+    (backup / "sessions" / ".launch-leases.json").write_text(
+        json.dumps([{"slot": "1", "ts": now - 5}]), encoding="utf-8"
+    )
+    # Slot 1 (active) is at 80% 5h with 1 plain session started after the lease.
+    # If matched, effective load = 80 + 1*8 = 88 < 90 (eligible, count=1).
+    # If unmatched (double-counted), effective load = 80 + 2*8 = 96 >= 90 (rejected!).
+    env = _PickEnv(monkeypatch, {"1": _u(five=80.0), "2": _u(five=95.0)}, active="1", plain=0)
+    env.sw.backup_dir = backup
+    default_live = ClaudeSession(
+        pid=os.getpid(),
+        session_id="sess-default",
+        cwd=str(tmp_path),
+        started_at=int((now - 4) * 1000),
+        kind="interactive",
+        entrypoint="cli",
+    )
+    monkeypatch.setattr(session_mod, "list_sessions", lambda d=None: [default_live])
+
+    picked = env.pick(record_lease=True)
+    assert picked is not None
+    assert picked[:3] == ("1", "1@x.com", 1)
