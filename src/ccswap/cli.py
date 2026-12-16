@@ -3616,7 +3616,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
             if sys.platform == "linux":
                 from ccswap.tray_linux import run as tray_run
 
-                sys.exit(tray_run(switcher))
+                sys.exit(tray_run(switcher, classic=True) if args.classic else tray_run(switcher))
             # menubar is import-safe without the extra; a missing rumps
             # surfaces from run() as a ClaudeSwitchError with the install hint.
             from ccswap.menubar import run as menubar_run

@@ -25,7 +25,8 @@
   let dirty = false;
 
   const edge = window.chrome?.webview;
-  const bridge = edge || window.webkit.messageHandlers.ccswap;
+  const linux = window.webkit?.messageHandlers?.ccswapLinux;
+  const bridge = edge || linux || window.webkit.messageHandlers.ccswap;
   const post = (msg) => bridge.postMessage(msg);
   // Mark an account action busy until it replies, and let that frame reach the screen
   // before posting (actions that stay on the app's main thread hold it until they finish).
@@ -561,15 +562,15 @@
             onclick: () => post({ action: "toggleQuotaLabel", value: word }) });
         }))),
       selectRow("Refresh every", iv.map((v) => [v, `${v} s`]), s.refreshInterval, "setInterval"),
-      edge ? setRow("Show panel at startup", null,
+      linux ? null : edge ? setRow("Show panel at startup", null,
         sw(data.showOnStartup, () => post({ action: "setShowOnStartup", value: !data.showOnStartup }), "Show panel at startup"))
         : setRow("Launch at login", s.launchAtLogin === "requiresApproval" ? "Allow ccswap in System Settings › General › Login Items." : null,
           sw(launchAtLogin, () => post({ action: "setLaunchAtLogin", value: !launchAtLogin }), "Launch at login")),
-      setRow(edge ? "Left click" : "Style", edge ? "Right-click for the full menu" : null,
+      linux ? null : setRow(edge ? "Left click" : "Style", edge ? "Right-click for the full menu" : null,
         seg(edge ? [["popover", "Panel"], ["classic", "Refresh"]] : [["popover", "Popover"], ["classic", "Classic"]],
           s.style, (v) => post({ action: "setStyle", value: v }))),
       ...Object.keys(ci).map((key) => setRow(names[key] || `Claude ${key}`, null, sw(ci[key], () => post({ action: "toggleIntegration", key }))))));
-    wrap.append(group(edge ? "Tray icon and tooltip" : "Menu bar title",
+    wrap.append(group(linux ? "Tray icon and label" : edge ? "Tray icon and tooltip" : "Menu bar title",
       setRow("Show", "Auto follows the account closest to its limit",
         seg([["auto", "Auto"]].concat(data.providers.map((p) => [p.id, p.label.split(" ")[0], p.id])), data.title.setting,
           (v) => post({ action: "setTitleProvider", value: v }), true), true),
@@ -631,7 +632,7 @@
         } }, any ? h("i") : null, `${any ? "Auto" : "Switch"} at ${threshold}`),
       h("button", { class: "ib" + (checking() ? " spin" : ""), title: "Refresh", "aria-label": checking() ? "Refreshing" : "Refresh",
         onclick: () => post({ action: "refresh" }) }, icon("refresh")),
-      edge ? h("button", { class: "ib", title: "Close panel (Esc)", "aria-label": "Close panel",
+      edge || linux ? h("button", { class: "ib", title: "Close panel (Esc)", "aria-label": "Close panel",
         onclick: () => post({ action: "dismiss" }) }, icon("close")) : null);
   }
 
@@ -731,6 +732,9 @@
         draw();
       }
     });
+  }
+  if (linux) document.body.classList.add("linux");
+  if (edge || linux) {
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape" && !e.isComposing) post({ action: "dismiss" });
     });

@@ -17,7 +17,7 @@ from ccswap.menubar import MenuBarSettings
 from ccswap.menubar_classic import MenuRow
 from ccswap.menubar_controller import MenuBarController, ProviderState
 from ccswap.providers import PROVIDERS
-from ccswap.quota_display import QuotaDisplay
+from ccswap.quota_display import QuotaDirection, QuotaDisplay
 
 
 def _make_controller(
@@ -212,6 +212,20 @@ def test_controller_icon_spec_claude_windows(mode, expected_text):
     assert tray.controller_icon_spec(ctrl, now=1000.0)[0] == expected_text
 
 
+def test_linux_tray_follows_dashboard_quota_direction_but_preserves_warning_color():
+    ctrl = _make_controller(
+        settings=MenuBarSettings(title_provider="claude", title_pct="5h"),
+        claude_adapted={"active_email": "c@example.com", "active_usage": {"five_hour": {"pct": 93}}},
+    )
+    ctrl.quota_display = QuotaDisplay(direction=QuotaDirection.REMAINING)
+    assert tray.controller_icon_spec(ctrl) == ("7", tray.RED, False)
+    assert "7% left" in tray.status_label(ctrl)
+    assert "7% left" in tray.tray_tooltip(ctrl)[0]
+    ctrl.states["claude"].adapted["active_usage"]["five_hour"]["pct"] = 0
+    assert tray.controller_icon_spec(ctrl) == ("100", tray.GREEN, False)
+    assert tray._text_segments("100") != tray._text_segments("10")
+
+
 def test_controller_icon_spec_passed_reset_rolls_to_unknown():
     ctrl = _make_controller(
         settings=MenuBarSettings(title_provider="claude", title_pct="7d"),
@@ -254,6 +268,8 @@ def test_linux_menu_rows_keep_upgrade_and_filter_popover():
     }
     ctrl = _make_controller(agy_adapted=agy_adapted)
     rows = tray.linux_menu_rows(ctrl)
+    assert rows[0].action == "open_dashboard"
+    assert all(row.action != "open_dashboard" for row in tray.linux_menu_rows(ctrl, dashboard=False))
 
     def _flatten(items):
         out = []
@@ -267,7 +283,7 @@ def test_linux_menu_rows_keep_upgrade_and_filter_popover():
     assert any("Antigravity" in lbl for lbl in labels)
     assert any("Gemini Models" in lbl for lbl in labels)
     assert any(lbl == "Manage Antigravity" for lbl in labels)
-    # Popover is macOS WKWebView-only; must be filtered out on Linux.
+    # Linux exposes its own entry point, without the macOS style switch.
     assert not any(r.action == "set_display" and r.args == ("style", "popover") for r in flat)
     assert not any(r.action == "set_launch_at_login" for r in flat)
     # In-menu upgrade IS supported on Linux.
@@ -433,7 +449,7 @@ def test_controller_open_log_linux_uses_xdg_open(monkeypatch, tmp_path):
     assert popen_mock.call_args.args[0] == ["xdg-open", str(log)]
 
 
-@pytest.mark.parametrize("flag", [None, "--install-service", "--service-status", "--uninstall-service"])
+@pytest.mark.parametrize("flag", [None, "--classic", "--install-service", "--service-status", "--uninstall-service"])
 def test_linux_menubar_cli_dispatch(monkeypatch, capsys, flag):
     fake = Mock(return_value=SimpleNamespace(_is_running_in_container=lambda: False))
     monkeypatch.setattr(cli, "ClaudeAccountSwitcher", fake)
@@ -462,8 +478,8 @@ def test_linux_menubar_cli_dispatch(monkeypatch, capsys, flag):
     with pytest.raises(SystemExit) as exc:
         cli.main()
     assert exc.value.code == 0
-    if flag is None:
-        run_mock.assert_called_once_with(fake.return_value)
+    if flag in (None, "--classic"):
+        run_mock.assert_called_once_with(fake.return_value, **({"classic": True} if flag else {}))
         assert all(not call.called for call in calls.values())
     else:
         run_mock.assert_not_called()
@@ -610,6 +626,117 @@ def _find_dbus_item_id(menu_iface, predicate):
         return None
 
     return walk(root)
+
+
+def test_dashboard_pipe_filters_actions_and_exits_on_dismissal(monkeypatch):
+    # Exercise both pipes without a GTK installation or desktop session.
+    start = asyncio.create_subprocess_exec
+
+    async def launch(*args, **kwargs):
+        return await start(sys.executable, "-u", "-c", """
+import json, sys
+print('{"action":"ready"}')
+assert json.loads(input()) == ["render", {"providers": []}]
+for action in ("setStyle", "setLaunchAtLogin", "unknown", "refresh"):
+    print(json.dumps({"action": action}))
+assert json.loads(input()) == ["reply", {"ok": True}]
+assert not sys.stdin.read()
+""", **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    actions = []
+    unavailable = Mock()
+
+    def submit(body, reply):
+        actions.append(body["action"])
+        if body["action"] == "ready":
+            panel.render({"providers": []})
+        elif body["action"] == "refresh":
+            reply({"ok": True})
+            panel.toggle()
+
+    async def run():
+        panel.toggle()
+        await asyncio.wait_for(panel.task, 5)
+
+    panel = tray.LinuxPopover(submit, unavailable)
+    asyncio.run(run())
+    unavailable.assert_not_called()
+    assert actions == ["ready", "refresh"]
+    assert not panel.ready
+
+
+def test_dashboard_missing_runtime_keeps_tray_available(monkeypatch):
+    async def missing(*args, **kwargs):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", missing)
+    submit, unavailable = Mock(), Mock()
+    panel = tray.LinuxPopover(submit, unavailable)
+
+    async def run():
+        panel.toggle()
+        await panel.task
+        await panel.close()
+
+    asyncio.run(run())
+    unavailable.assert_called_once_with()
+    submit.assert_not_called()
+    assert not panel.ready
+
+
+def test_dashboard_shares_tray_refresh_and_action_queue(monkeypatch, tmp_path):
+    from dbus_fast import Variant
+
+    switcher, exported, started, events, _ = _run_linux_tray_harness(monkeypatch, tmp_path)
+    rendered = threading.Event()
+    replied = threading.Event()
+
+    class Panel:
+        ready = False
+
+        def __init__(self, submit, unavailable):
+            self.submit = submit
+
+        def toggle(self, x, y):
+            events.append(("activate", x, y))
+            self.ready = True
+            self.submit({"action": "ready"}, None)
+
+        def render(self, data):
+            if rendered.is_set():
+                return
+            rendered.set()
+            events.append(("render", data["settings"]["threshold"]))
+            self.submit({"action": "toggleAuto", "provider": "claude", "enabled": True},
+                        lambda result: replied.set() if result["ok"] else None)
+
+        async def close(self):
+            events.append(("close",))
+
+    monkeypatch.setattr(tray, "LinuxPopover", Panel)
+
+    def drive():
+        assert started.wait(timeout=5)
+        sni = exported[tray.SNI_PATH]
+        _dbus_call(sni, "SecondaryActivate", 100, 10)
+        _dbus_call(sni, "Activate", 123, 12)
+        replied.wait(timeout=5)
+        menu = exported[tray.MENU_PATH]
+        _dbus_call(menu, "Event", 0, "opened", Variant("i", 0), 0)
+        quit_id = _find_dbus_item_id(menu, lambda lbl, _: lbl == "Quit")
+        _dbus_call(menu, "Event", quit_id, "clicked", Variant("i", 0), 0)
+
+    driver = threading.Thread(target=drive, daemon=True)
+    driver.start()
+    assert tray.run(switcher) == 0
+    driver.join(timeout=5)
+    assert replied.is_set()
+    assert ("activate", 123, 12) in events
+    assert ("refresh", (None, True)) in events
+    assert ("refresh", ()) in events
+    assert ("render", 90) in events
+    assert events.index(("set_auto", "claude", True)) < events.index(("close",))
 
 
 def test_run_executes_accepted_set_auto_before_quit(monkeypatch, tmp_path):

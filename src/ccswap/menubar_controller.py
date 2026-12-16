@@ -328,7 +328,8 @@ class MenuBarController:
             thread.join()
         # The restart marker still names this pid until relaunch() exits;
         # ignored, a late SIGUSR1 can't kill it with the engines stopped.
-        if hasattr(signal, "SIGUSR1"):  # not on Windows
+        # Linux drains on a worker. Its existing handler only queues a restart.
+        if hasattr(signal, "SIGUSR1") and threading.current_thread() is threading.main_thread():
             signal.signal(signal.SIGUSR1, signal.SIG_IGN)
         return True
 

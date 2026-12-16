@@ -99,6 +99,15 @@ def test_quiesce_ignores_restart_requests_before_the_relaunch(env, execs):  # no
     assert execs == [(signal.SIGUSR1, signal.SIG_IGN)]
 
 
+def test_linux_worker_quiesce_leaves_main_thread_signal_handler_alone(env, execs):  # noqa: F811
+    results = []
+    thread = threading.Thread(target=lambda: results.append(env.ctl.quiesce()))
+    thread.start()
+    thread.join(timeout=5)
+    assert results == [True]
+    assert execs == []
+
+
 def test_failed_upgrade_alerts_and_keeps_the_banner(checked, monkeypatch):
     monkeypatch.setattr(update_check, "upgrade_quietly", lambda current, *, classic: (None, "uv tool upgrade ccswap failed: boom"))
     checked.ctl.tick()

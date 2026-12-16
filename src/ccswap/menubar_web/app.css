@@ -16,13 +16,14 @@ html, body { margin: 0; height: 100%; }
 body { font: 13px -apple-system, BlinkMacSystemFont, sans-serif; color: var(--text); background: var(--bg);
   display: flex; flex-direction: column; overflow: hidden; -webkit-user-select: none; }
 body.windows { font-family: "Segoe UI Variable", "Segoe UI", sans-serif; border: 1px solid var(--card-line); }
-.windows main { scrollbar-width: thin; scrollbar-color: var(--track) transparent; overflow-x: hidden; }
+body.linux { font-family: system-ui, sans-serif; border: 1px solid var(--track); }
+:is(.windows, .linux) main { scrollbar-width: thin; scrollbar-color: var(--track) transparent; overflow-x: hidden; }
 .windows .pcard { padding-block: 10px; margin-bottom: 8px; }
 .windows .pcard:last-child { margin-bottom: 0; }
 .windows .pcard .acct { padding-top: 3px; margin-top: 6px; }
 .windows .grows { padding-top: 5px; margin-top: 6px; }
-.windows .seg.full button { padding-inline: 5px; }
-.windows .err, .windows .note, .windows .logline { overflow-wrap: anywhere; }
+:is(.windows, .linux) .seg.full button { padding-inline: 5px; }
+:is(.windows, .linux) :is(.err, .note, .logline) { overflow-wrap: anywhere; }
 .windows details.note summary { cursor: pointer; }
 .windows details.note div { margin-top: 6px; user-select: text; }
 button { font: inherit; color: inherit; background: var(--glass); border: 1px solid var(--card-line);

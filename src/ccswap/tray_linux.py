@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 import functools
 import logging
@@ -35,12 +36,14 @@ import threading
 import time
 from pathlib import Path
 
-from ccswap import agy_autoswitch, linux_service, menubar, menubar_classic, oauth
+from ccswap import agy_autoswitch, linux_service, menubar, menubar_classic, menubar_popover, oauth
 from ccswap.exceptions import ClaudeSwitchError
 from ccswap.fsutil import atomic_write_bytes
 from ccswap.launch_agent import RESTART_MARKER
+from ccswap.linux_popover import LinuxPopover
 from ccswap.locking import FileLock
 from ccswap.menubar_controller import MenuBarController
+from ccswap.quota_display import QuotaDirection
 
 logger = logging.getLogger("ccswap.tray")
 
@@ -114,6 +117,7 @@ def tray_tooltip(controller, *, now: float | None = None) -> tuple[str, str]:
         now=now,
         alias=active.get("active_alias"),
         attention=controller.health()[1],
+        mode=controller.quota_display,
     )
     extra: list[str] = []
     for pid, state in controller.states.items():
@@ -136,8 +140,8 @@ def tray_tooltip(controller, *, now: float | None = None) -> tuple[str, str]:
             else:
                 five = menubar._scoped_max(usage, "5h", now)
                 seven = menubar._scoped_max(usage, "weekly", now)
-        five_text = "?" if five is None else f"{five:.0f}%"
-        seven_text = "?" if seven is None else f"{seven:.0f}%"
+        five_text = controller.quota_display.label(five)
+        seven_text = controller.quota_display.label(seven)
         extra.append(f"{label}: {short_name} 5h {five_text} · 7d {seven_text}")
     return head or "ccswap", "\n".join(extra)
 
@@ -155,6 +159,7 @@ def status_label(controller, *, now: float | None = None) -> str:
         now=now,
         alias=adapted.get("active_alias"),
         icon=False,
+        mode=controller.quota_display,
     )
     name = "⚠ ccswap" if controller.health()[1] else "ccswap"
     return f"{name} · {detail}" if detail else name
@@ -206,7 +211,10 @@ def controller_icon_spec(
             values = [menubar._scoped_max(usage, duration, now) for duration in ("5h", "weekly")]
         live = [p for p in values if p is not None]
         pct = max(live) if live else None
-    return icon_spec(pct, controller.threshold() or 90, attention=attention)
+    text, color, attention = icon_spec(pct, controller.threshold() or 90, attention=attention)
+    if pct is not None and controller.quota_display.direction == QuotaDirection.REMAINING:
+        text = f"{controller.quota_display.percent(pct):.0f}"
+    return text, color, attention
 
 
 # ---- Pure-Python ARGB32 numeric badge renderer (no Pillow / fonts required) --
@@ -412,14 +420,18 @@ def _paint_dot(
 
 
 def _text_segments(text: str) -> list[tuple[float, float, float, float]]:
-    """Lay out 1–2 bold badge characters centered inside the normalized [0..1] icon."""
-    chars = list(text[:2]) or ["?"]
+    """Lay out the badge, including a full 100% in remaining-quota mode."""
+    chars = list(text[:3]) or ["?"]
     n = len(chars)
     if n == 1:
         ch = chars[0]
         glyph_w = 0.58 if ch == "⇄" else 0.44
         glyph_h = 0.58
         gap = 0.0
+    elif n == 3:
+        glyph_w = 0.21
+        glyph_h = 0.50
+        gap = 0.09
     else:
         glyph_w = 0.30
         glyph_h = 0.56
@@ -444,6 +456,8 @@ def render_icon_pixmap(
     buf = bytearray(size * size * 4)
     _paint_rounded_rect(buf, size, size * 0.21, color)
     stroke_radius = max(0.75, size * (0.040 if len(text) >= 2 else 0.052))
+    if len(text) == 3:
+        stroke_radius = max(0.65, size * 0.032)
     _paint_segments(buf, size, _text_segments(text), stroke_radius, WHITE, 1.0)
     if attention:
         _paint_dot(buf, size, size * 0.84, size * 0.16, max(2.0, size * 0.12), (255, 220, 60))
@@ -460,7 +474,7 @@ def render_icon_pixmaps(
 
 # ---- Menu specification & pure-Python DBusMenu model ------------------------
 
-def linux_menu_rows(controller) -> list[menubar_classic.MenuRow]:
+def linux_menu_rows(controller, *, dashboard=True) -> list[menubar_classic.MenuRow]:
     """Build the Linux status-bar menu from ``menubar_classic.menu_spec``.
 
     Filters out the macOS WKWebView popover switch and the macOS Login Items
@@ -485,7 +499,10 @@ def linux_menu_rows(controller) -> list[menubar_classic.MenuRow]:
             ))
         return result
 
-    return convert(menubar_classic.menu_spec(controller))
+    rows = convert(menubar_classic.menu_spec(controller))
+    if dashboard:
+        rows.insert(0, menubar_classic.MenuRow("Open dashboard", action="open_dashboard"))
+    return rows
 
 
 def _escape_mnemonic(label: str) -> str:
@@ -880,7 +897,7 @@ class LinuxUI:
 
 # ---- D-Bus ServiceInterface definitions (lazy-imported dbus-fast) -----------
 
-def _build_dbus_interfaces(menu_model: DBusMenuModel, on_click, on_refresh):
+def _build_dbus_interfaces(menu_model: DBusMenuModel, on_click, on_refresh, on_activate=None):
     """Create ``(StatusNotifierItemInterface, DBusMenuInterface)`` instances."""
     from dbus_fast import PropertyAccess, Variant
     from dbus_fast.service import ServiceInterface, dbus_property, method, signal as dbus_signal
@@ -924,7 +941,7 @@ def _build_dbus_interfaces(menu_model: DBusMenuModel, on_click, on_refresh):
 
         @dbus_property(access=PropertyAccess.READ)
         def ItemIsMenu(self) -> "b":
-            return True
+            return on_activate is None
 
         @dbus_property(access=PropertyAccess.READ)
         def IconName(self) -> "s":
@@ -976,7 +993,10 @@ def _build_dbus_interfaces(menu_model: DBusMenuModel, on_click, on_refresh):
 
         @method()
         def Activate(self, x: "i", y: "i"):
-            on_refresh()
+            if on_activate is None:
+                on_refresh()
+            else:
+                on_activate(x, y)
 
         @method()
         def SecondaryActivate(self, x: "i", y: "i"):
@@ -1167,7 +1187,7 @@ def _acquire_instance_lock(backup_dir: Path) -> FileLock | None:
     return lock
 
 
-def run(switcher) -> int:
+def run(switcher, *, classic=False) -> int:
     """Entry point for ``ccswap menubar`` on Linux. Blocks until quit or signal."""
     # Ignore SIGUSR1 until the controller handler is registered (matches macOS).
     if hasattr(signal, "SIGUSR1"):
@@ -1209,6 +1229,7 @@ def run(switcher) -> int:
 
         loop = asyncio.get_running_loop()
         stop_async = asyncio.Event()
+        panel = None
 
         try:
             bus = await MessageBus(bus_type=BusType.SESSION).connect()
@@ -1315,7 +1336,8 @@ def run(switcher) -> int:
                 wake.set()
 
             _STATE_LOCK_ACTIONS = frozenset(
-                {"set_display", "set_auto", "restart_engine", "set_threshold"}
+                {"set_display", "set_auto", "restart_engine", "set_threshold",
+                 "set_quota_display", "toggle_quota_label", "toggle_claude_integration"}
             )
             _LOCAL_SNAPSHOT_ACTIONS = frozenset(
                 {"add_login", "add_token", "remove", "set_disabled", "switch_to", "rotate", "refresh_creds"}
@@ -1362,7 +1384,53 @@ def run(switcher) -> int:
                 finally:
                     wake.set()
 
+            def panel_worker(body, reply) -> None:
+                action = body["action"]
+                # Keep the ticker free during I/O and native confirmation dialogs.
+                slow = action in menubar_popover.BACKGROUND_ACTIONS or action in ("toggleDisabled", "openLog")
+                with nullcontext() if slow else state_lock:
+                    result = menubar_popover.dispatch(
+                        controller, body, confirm=lambda title, msg: ui.confirm(title, msg, "Remove"),
+                    )
+                if result is None:
+                    return
+                if result["ok"] and action in (
+                    "switch", "rotate", "remove", "addLogin", "addToken", "toggleDisabled", "refreshCreds",
+                ):
+                    _sync_local_snapshot(body.get("provider") or "claude")
+                schedule_dbus(reply, result)
+                menu_dirty.set()
+                wake.set()
+
+            def submit_page(body, reply) -> None:
+                action = body["action"]
+                if action == "quit":
+                    request_quit()
+                    return
+                with submit_lock:
+                    if closing.is_set() or stopped.is_set():
+                        return
+                    if action == "ready":
+                        menu_dirty.set()
+                        on_main(controller.refresh)
+                    elif action == "refresh":
+                        on_main(panel_worker, body, reply)
+                    else:
+                        executor.submit(panel_worker, body, reply)
+
+            def panel_unavailable() -> None:
+                ui.notify("ccswap", "Dashboard unavailable",
+                          "The tray menu still works. On Ubuntu check python3-gi, "
+                          "gir1.2-gtk-3.0 and gir1.2-webkit2-4.1.")
+
+            def open_dashboard(x=-1, y=-1) -> None:
+                if panel and not closing.is_set():
+                    panel.toggle(x, y)
+
             def submit(row) -> None:
+                if row.action == "open_dashboard":
+                    open_dashboard()
+                    return
                 if row.action == "quit":
                     request_quit()
                     return
@@ -1375,7 +1443,11 @@ def run(switcher) -> int:
                     controller._on_main(controller.refresh, None, True)
 
             executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tray-action")
-            sni_iface, menu_iface = _build_dbus_interfaces(menu_model, submit, on_refresh)
+            if not classic:
+                panel = LinuxPopover(submit_page, panel_unavailable)
+            sni_iface, menu_iface = _build_dbus_interfaces(
+                menu_model, submit, on_refresh, open_dashboard if panel else None,
+            )
             bus.export(SNI_PATH, sni_iface)
             bus.export(MENU_PATH, menu_iface)
 
@@ -1409,7 +1481,7 @@ def run(switcher) -> int:
             )
 
             # Publish initial menu before registering so the panel never reads an empty root.
-            menu_model.publish(linux_menu_rows(controller))
+            menu_model.publish(linux_menu_rows(controller, dashboard=panel is not None))
             if not await _register_with_watcher(bus):
                 logger.warning(
                     "No StatusNotifierWatcher found on D-Bus (on Ubuntu GNOME, ensure "
@@ -1439,7 +1511,11 @@ def run(switcher) -> int:
                 new_title = ttl if ttl != last_title else None
                 last_spec, last_label, last_tooltip, last_title = spec, lbl, tip, ttl
 
-                new_rev = menu_model.publish(linux_menu_rows(controller)) if dirty else None
+                new_rev = None
+                if dirty:
+                    new_rev = menu_model.publish(linux_menu_rows(controller, dashboard=panel is not None))
+                    if panel and panel.ready:
+                        schedule_dbus(panel.render, controller.payload())
 
                 def _push() -> None:
                     if not bus.connected:
@@ -1504,6 +1580,8 @@ def run(switcher) -> int:
             stopped.set()
             wake.set()
             try:
+                if panel:
+                    await panel.close()
                 if ticker is not None and ticker.is_alive():
                     ticker.join()
                 if executor is not None:

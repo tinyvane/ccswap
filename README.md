@@ -107,7 +107,11 @@ ccswap menubar --service-status
 ccswap menubar --uninstall-service
 ```
 
-The indicator shows a color-coded numeric usage badge icon (`0`–`99`, `!`, `?`, `⇄`) plus live account and usage text in Ubuntu's top bar (`XAyatanaLabel`), with the full classic dropdown menu (Claude Code, Codex and Antigravity accounts, switching, auto-switch toggles, display settings, switch history and in-menu upgrades). Antigravity uses Linux Secret Service (`org.freedesktop.secrets`, e.g. GNOME Keyring / KWallet). Middle-click or double-click refreshes immediately. Desktop notifications go over `org.freedesktop.Notifications`; dialogs use `zenity` (pre-installed on Ubuntu Desktop), `kdialog` or `tkinter`. Service logs live in `journalctl --user -u ccswap-menubar.service`, and `ccswap upgrade` restarts a running service cleanly via `SIGUSR1`.
+On Ubuntu GNOME, click **ccswap** in the top bar and choose **Open dashboard**, or double-click the indicator. Middle-click refreshes usage. Other panels can open the dashboard on a single click. Press Esc or click outside to dismiss it. The dashboard shares account switching, quotas, settings and refreshes with the classic menu.
+
+The dashboard displays the bundled `menubar_web` files locally in WebKitGTK. On Ubuntu, install missing desktop dependencies with `sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1`. The classic menu works without these packages. Run `ccswap menubar --classic` for a menu-only session.
+
+The indicator shows a color-coded numeric badge and live account and usage text in Ubuntu's top bar (`XAyatanaLabel`). Antigravity uses Linux Secret Service (`org.freedesktop.secrets`, e.g. GNOME Keyring / KWallet). Desktop notifications go over `org.freedesktop.Notifications`. Dialogs use `zenity` (pre-installed on Ubuntu Desktop), `kdialog` or `tkinter`. Service logs live in `journalctl --user -u ccswap-menubar.service`, and `ccswap upgrade` restarts a running service via `SIGUSR1`.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/errhythm/ccswap/main/assets/menubar-popover.png" width="360" alt="ccswap menu bar popover: Claude Code, Codex and Antigravity cards, each with a usage ring and a Switch button per account">

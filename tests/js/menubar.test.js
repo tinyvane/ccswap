@@ -15,7 +15,7 @@ let w, doc, posts;
 
 // By default the fake bridge behaves like the app: frames are immediate and every action
 // gets its reply. Busy-state tests pass { live: true } and drive both by hand.
-function boot(p = payload(), { live = false, windows = false } = {}) {
+function boot(p = payload(), { live = false, windows = false, linux = false } = {}) {
   if (w) w.close(); // each window owns a 30 s setInterval
   const dom = new JSDOM(HTML, { runScripts: "outside-only", pretendToBeVisual: true });
   w = dom.window;
@@ -28,6 +28,7 @@ function boot(p = payload(), { live = false, windows = false } = {}) {
     if (!live && m.action !== "ready" && w.ccswap) w.ccswap.reply({ ok: true, action: m.action });
   } } } };
   if (windows) w.chrome = { webview: { ...w.webkit.messageHandlers.ccswap, addEventListener() {} } };
+  if (linux) w.webkit.messageHandlers = { ccswapLinux: w.webkit.messageHandlers.ccswap };
   if (!live) w.requestAnimationFrame = (cb) => { cb(0); return 0; };
   w.Range.prototype.getBoundingClientRect = () => ({ width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0 });
   w.eval(fs.readFileSync(APP_JS, "utf8"));
@@ -51,6 +52,21 @@ const VIEWS = ["All", "Claude Code", "Codex", "Antigravity"];
 test("boot posts ready", () => {
   boot();
   assert.deepEqual(posts[0], { action: "ready" });
+});
+
+test("Linux uses the shared dashboard with native dismissal and applicable settings", () => {
+  boot(payload(), { linux: true });
+  assert.deepEqual(posts, [{ action: "ready" }]);
+  open("Codex");
+  assert.match($("#view").textContent, /c@example\.com/);
+  click($("#f-refresh"));
+  assert.deepEqual(lastPost(), { action: "refresh" });
+  click($("#f-settings"));
+  assert.match($("#view").textContent, /Tray icon and label/);
+  assert.doesNotMatch($("#view").textContent, /Launch at login|Show panel at startup|Style|Left click/);
+  click($('[aria-label="Close panel"]'));
+  doc.dispatchEvent(new w.KeyboardEvent("keydown", { key: "Escape" }));
+  assert.deepEqual(posts.slice(-2), [{ action: "dismiss" }, { action: "dismiss" }]);
 });
 
 test("Windows offers instructions without posting an unsupported in-place upgrade", () => {
