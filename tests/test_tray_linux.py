@@ -144,12 +144,12 @@ def test_tooltip_and_status_label_cover_all_providers():
 
     # XAyatanaLabel omits the text icon glyph but carries live name and percentages.
     lbl = tray.status_label(ctrl, now=1000.0)
-    assert "alice" in lbl and "25%" in lbl and "50%" in lbl
+    assert lbl == "ccswap · alice · 25% · 50%"
     assert "⇄" not in lbl
 
     # Attention prefixes warning glyph.
     ctrl._attention = True
-    assert tray.status_label(ctrl, now=1000.0).startswith("⚠ ")
+    assert tray.status_label(ctrl, now=1000.0).startswith("⚠ ccswap · ")
 
     # Switching title_provider to agy moves agy to primary without duplicating it in body.
     ctrl._attention = False

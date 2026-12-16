@@ -148,15 +148,16 @@ def status_label(controller, *, now: float | None = None) -> str:
     primary_pid = _effective_title_provider(controller)
     state = controller.states.get(primary_pid)
     adapted = (state.adapted if state else None) or {}
-    return menubar.format_title(
+    detail = menubar.format_title(
         adapted.get("active_email"),
         adapted.get("active_usage"),
         controller.settings,
         now=now,
         alias=adapted.get("active_alias"),
-        attention=controller.health()[1],
         icon=False,
     )
+    name = "⚠ ccswap" if controller.health()[1] else "ccswap"
+    return f"{name} · {detail}" if detail else name
 
 
 def icon_spec(
