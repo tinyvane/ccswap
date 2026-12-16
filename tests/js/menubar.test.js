@@ -471,3 +471,42 @@ test("label toggles change only the suffix on quotas, gauges and switch points",
     }
   }
 });
+
+test("Antigravity grouped quotas render on Overview and per-group cards in detail tab", () => {
+  const soon = (min) => new Date(Date.now() + min * 60000).toISOString();
+  const p = payload();
+  p.providers[2].accounts[0].windows = [
+    { id: "Gemini Models/gemini-weekly/weekly", label: "Gemini Models · weekly", pct: 76.6,
+      durationS: 604800, resetsAt: soon(3000), scope: { group: "Gemini Models", bucket: "Weekly Limit Remaining" } },
+    { id: "Gemini Models/gemini-5h/5h", label: "Gemini Models · 5h", pct: 11.7,
+      durationS: 18000, resetsAt: soon(15), scope: { group: "Gemini Models", bucket: "Five Hour Limit Remaining" } },
+    { id: "Claude and GPT models/3p-weekly/weekly", label: "Claude and GPT models · weekly", pct: 0,
+      durationS: 604800, scope: { group: "Claude and GPT models", bucket: "Weekly Limit Remaining" } },
+    { id: "Claude and GPT models/3p-5h/5h", label: "Claude and GPT models · 5h", pct: 0,
+      durationS: 18000, scope: { group: "Claude and GPT models", bucket: "Five Hour Limit Remaining" } },
+  ];
+  boot(p);
+
+  const agyCard = $$("#view .pcard").find((c) => c.textContent.includes("Antigravity"));
+  const grows = [...agyCard.querySelectorAll(".grow")];
+  assert.equal(grows.length, 2);
+  assert.match(grows[0].textContent, /Gemini Models.*5h12%.*wk77%/);
+  assert.match(grows[1].textContent, /Claude and GPT models.*5h0%.*wk0%/);
+
+  open("Antigravity");
+  assert.equal($(".hero .name").textContent, "Gemini Models");
+  assert.equal($(".hero .pct").textContent, "77%");
+  const groupCard = (name) => $$("section.card:not(.hero)").find((c) => c.textContent.includes(name));
+  const geminiCard = groupCard("Gemini Models");
+  const thirdPartyCard = groupCard("Claude and GPT models");
+  assert.ok(geminiCard && thirdPartyCard);
+  assert.match(geminiCard.textContent, /5-hour.*12%.*Weekly.*77%/);
+  assert.match(thirdPartyCard.textContent, /5-hour.*0%.*No active window/);
+  assert.ok(!$("#view").textContent.includes("per-model"));
+  assert.ok(!/\b(null|undefined)\b/.test($("#view").textContent));
+
+  p.settings.quotaDisplay = "remaining";
+  w.ccswap.render(p);
+  assert.equal($(".hero .pct").textContent, "23% left");
+  assert.match(groupCard("Claude and GPT models").textContent, /100% left/);
+});
