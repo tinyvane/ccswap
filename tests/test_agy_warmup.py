@@ -87,6 +87,7 @@ def test_warmup_runs_in_private_home_and_writes_back_rotation(provider, monkeypa
         assert env["HOME"] != str(Path.home()) and env["HOME"] == str(kwargs["cwd"])
         assert env["USERPROFILE"] == env["HOME"]
         assert env["SSH_TTY"] == "/dev/ccswap-usage"
+        assert env["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
         assert kwargs["stdin"] == subprocess.DEVNULL
         assert 0 < kwargs["timeout"] <= 45
         # The guard is durable before the child can spend quota.

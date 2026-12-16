@@ -2660,7 +2660,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
             if sys.platform == "win32":
                 from ccswap.tray_windows import run as tray_run
 
-                sys.exit(tray_run(switcher))
+                sys.exit(tray_run(switcher, classic=True) if args.classic else tray_run(switcher))
             if sys.platform == "linux":
                 from ccswap.tray_linux import run as tray_run
 
