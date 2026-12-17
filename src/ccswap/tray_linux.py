@@ -1105,6 +1105,7 @@ def _build_dbus_interfaces(menu_model: DBusMenuModel, on_click, on_refresh, on_a
     class DBusMenuInterface(ServiceInterface):
         def __init__(self) -> None:
             super().__init__(MENU_INTERFACE)
+            self.replay_label_on_layout = False
 
         @dbus_property(access=PropertyAccess.READ)
         def Version(self) -> "u":
@@ -1126,6 +1127,13 @@ def _build_dbus_interfaces(menu_model: DBusMenuModel, on_click, on_refresh, on_a
         def GetLayout(
             self, parentId: "i", recursionDepth: "i", propertyNames: "as"
         ) -> "u(ia{sv}av)":
+            # On unlock GNOME AppIndicators can cache XAyatanaLabel before
+            # its label widget is ready. The first root layout request means
+            # the new indicator is listening, even if usage hasn't changed.
+            if parentId == 0 and self.replay_label_on_layout:
+                self.replay_label_on_layout = False
+                if sni.XAyatanaLabel:
+                    sni.emit_properties_changed({"XAyatanaLabel": sni.XAyatanaLabel}, [])
             return menu_model.get_layout(parentId, recursionDepth, propertyNames, Variant)
 
         @method()
@@ -1508,6 +1516,10 @@ def run(switcher, *, classic=False) -> int:
             bus.export(SNI_PATH, sni_iface)
             bus.export(MENU_PATH, menu_iface)
 
+            async def register() -> bool:
+                menu_iface.replay_label_on_layout = "gnome" in desktops
+                return await _register_with_watcher(bus)
+
             # Re-register automatically whenever GNOME Shell / panel restarts.
             def _on_bus_message(msg) -> None:
                 if (
@@ -1518,7 +1530,7 @@ def run(switcher, *, classic=False) -> int:
                     and msg.body[0] == WATCHER_BUS
                     and msg.body[2]
                 ):
-                    task = loop.create_task(_register_with_watcher(bus))
+                    task = loop.create_task(register())
                     task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
 
             bus.add_message_handler(_on_bus_message)
@@ -1539,7 +1551,7 @@ def run(switcher, *, classic=False) -> int:
 
             # Publish initial menu before registering so the panel never reads an empty root.
             menu_model.publish(linux_menu_rows(controller, dashboard=panel is not None))
-            if not await _register_with_watcher(bus):
+            if not await register():
                 logger.warning(
                     "No StatusNotifierWatcher found on D-Bus (on Ubuntu GNOME, ensure "
                     "ubuntu-appindicators is enabled). Waiting for it to appear."

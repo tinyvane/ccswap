@@ -507,7 +507,9 @@ def test_linux_already_running_exit_propagates(monkeypatch):
     assert exc.value.code == 3
 
 
-def _run_linux_tray_harness(monkeypatch, tmp_path, *, quiesce_result=True, stop_result=True):
+def _run_linux_tray_harness(
+    monkeypatch, tmp_path, *, quiesce_result=True, stop_result=True, on_register=None
+):
     """Run tray_linux.run() against an in-memory fake D-Bus MessageBus and controller."""
     monkeypatch.setenv("XDG_CURRENT_DESKTOP", "KDE")
     events: list[tuple] = []
@@ -534,6 +536,8 @@ def _run_linux_tray_harness(monkeypatch, tmp_path, *, quiesce_result=True, stop_
             self.calls.append(msg)
             if msg.member == "Notify":
                 notifications.append((msg.body[3], msg.body[4]))
+            if msg.member == "RegisterStatusNotifierItem" and on_register:
+                on_register(self)
             from dbus_fast import MessageType
 
             return SimpleNamespace(message_type=MessageType.METHOD_RETURN, body=[])
@@ -627,6 +631,52 @@ def _find_dbus_item_id(menu_iface, predicate):
         return None
 
     return walk(root)
+
+
+@pytest.mark.parametrize("desktop", ["ubuntu:GNOME", "KDE"])
+def test_only_gnome_replays_unchanged_label_when_watcher_returns(monkeypatch, tmp_path, desktop):
+    from dbus_fast import MessageType, Variant
+
+    label = "ccswap · test · 45%"
+    changed = Mock()
+    counts = []
+
+    def quit_tray(menu):
+        quit_id = _find_dbus_item_id(menu, lambda text, _: text == "Quit")
+        _dbus_call(menu, "Event", quit_id, "clicked", Variant("i", 0), 0)
+
+    def on_register(bus):
+        sni, menu = exported[tray.SNI_PATH], exported[tray.MENU_PATH]
+        if not sni.XAyatanaLabel:
+            # The first watcher reads the layout, then gets a normal label update.
+            _dbus_call(menu, "GetLayout", 0, -1, [])
+            sni.apply_state(label=label)
+            monkeypatch.setattr(sni, "emit_properties_changed", changed)
+            watcher_back = SimpleNamespace(
+                message_type=MessageType.SIGNAL, interface="org.freedesktop.DBus",
+                member="NameOwnerChanged", body=[tray.WATCHER_BUS, "", ":1.42"],
+            )
+            loop = asyncio.get_running_loop()
+            loop.call_later(2, quit_tray, menu)  # Bound the test if re-registration breaks.
+            loop.call_soon(bus.handlers[0], watcher_back)
+            return
+
+        # Only the first root layout after reconnect should replay the label.
+        for parent in (1, 0, 0):
+            _dbus_call(menu, "GetLayout", parent, -1, [])
+            counts.append(changed.call_count)
+        quit_tray(menu)
+
+    switcher, exported, *_ = _run_linux_tray_harness(monkeypatch, tmp_path, on_register=on_register)
+    monkeypatch.setenv("XDG_CURRENT_DESKTOP", desktop)
+    monkeypatch.setattr(tray, "status_label", lambda _: label)
+    assert tray.run(switcher, classic=True) == 0
+    if desktop == "ubuntu:GNOME":
+        assert counts == [0, 1, 1]
+        changed.assert_called_once_with({"XAyatanaLabel": label}, [])
+    else:
+        assert counts == [0, 0, 0]
+        changed.assert_not_called()
 
 
 def test_dashboard_pipe_filters_actions_and_exits_on_dismissal(monkeypatch):
